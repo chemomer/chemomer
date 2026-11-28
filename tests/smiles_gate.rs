@@ -40,7 +40,7 @@ fn the_smiles_reader_derives_the_recorded_identities() {
     // triage.json): a triaged row is an EXPECTED failure, and a
     // triaged row that passes is a retirement to act on, never a
     // silent skip.
-    let Ok(triage_text) = fs::read_to_string(dir.join("corpus/triage.json")) else {
+    let Ok(triage_text) = fs::read_to_string(dir.join("corpus/smiles-triage.json")) else {
         return;
     };
     let triage: serde_json::Map<String, serde_json::Value> =
