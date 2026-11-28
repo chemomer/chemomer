@@ -116,9 +116,9 @@ pub enum Directionality {
 }
 
 /// One reaction component: either a molecule as drawn by its V2000
-/// molfile block (the `$MOL` body, header lines through `M  END`), a
-/// No-Structure placeholder, or — after a RInChI decode — a bare
-/// identifier carried over from the string (see
+/// or V3000 molfile block (the `$MOL` body, header lines through
+/// `M  END`), a No-Structure placeholder, or — after a RInChI
+/// decode — a bare identifier carried over from the string (see
 /// [`reaction_from_rinchi`]).
 #[derive(Debug, Clone)]
 pub struct RinchiComponent {
@@ -173,6 +173,15 @@ impl RinchiComponent {
         let Some(counts) = lines.get(3) else {
             return false;
         };
+        // The V3000 dispatch (mdl_molfile_reader.cpp
+        // read_molecule_from_stream checks the counts line's version
+        // stamp): the atom count lives on the V3000 COUNTS line, the
+        // single atom's symbol on the first V30 atom line — the V2000
+        // quasi-counts line reads 0/0 there.
+        let version = counts.get(33..).unwrap_or("");
+        if version.split_whitespace().last() == Some("V3000") {
+            return self.v3000_is_no_structure(&lines);
+        }
         let atom_count: usize = counts.get(0..3).unwrap_or("").trim().parse().unwrap_or(0);
         if atom_count == 0 {
             return true;
@@ -184,6 +193,45 @@ impl RinchiComponent {
             .get(4)
             .map(|line| line.get(31..34).unwrap_or("").trim());
         matches!(symbol, Some(symbol) if SPECIAL_ATOMS.contains(&symbol))
+    }
+
+    /// The V3000 half of the No-Structure rule (the reference's
+    /// read_V3000_molecule_from_stream): the atom count reads off the
+    /// `M  V30 COUNTS` line; a single atom is a No-Structure exactly
+    /// when its symbol — the second field after the V30 prefix — is a
+    /// placeholder. A malformed block defers to the engine path, whose
+    /// parse reports it.
+    fn v3000_is_no_structure(&self, lines: &[&str]) -> bool {
+        const V30_PREFIX: &str = "M  V30 ";
+        fn body(line: &str) -> &str {
+            line.strip_prefix(V30_PREFIX).unwrap_or(line)
+        }
+        let Some(begin) = lines.get(4).map(|line| body(line)) else {
+            return false;
+        };
+        if begin != "BEGIN CTAB" {
+            return false;
+        }
+        let Some(atom_count) = lines
+            .get(5)
+            .map(|line| body(line))
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|field| field.parse::<usize>().ok())
+        else {
+            return false;
+        };
+        if atom_count == 0 {
+            return true;
+        }
+        if atom_count > 1 {
+            return false;
+        }
+        let symbol = lines
+            .get(6)
+            .map(|line| body(line))
+            .and_then(|line| line.split_whitespace().nth(1))
+            .unwrap_or("");
+        SPECIAL_ATOMS.contains(&symbol)
     }
 
     /// The component's identity triple: standard InChI, AuxInfo, and

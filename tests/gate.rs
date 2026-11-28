@@ -639,6 +639,115 @@ fn the_rinchi_equals_the_oracle_recording() {
     println!("rinchi gate: pass {pass}, total {}", cases.len());
 }
 
+/// The stereo-groups RInChI gate: the corpus's rinchi-stereo-groups
+/// tranche records reactions whose components carry the V3000
+/// enhanced-stereo collection blocks (the CFG wedges over
+/// ABS/AND/OR groups), each with the oracle's five RInChI lines. The
+/// pinned law (the recording aborts on divergence): the collections
+/// are identity-inert on the reaction side too — every grouped
+/// variant's RInChI equals its no-collection twin's, so the same
+/// `parse_rxnfile` → assembly path reproduces the recordings
+/// byte-for-byte.
+#[test]
+fn the_rinchi_stereo_groups_match_the_oracle() {
+    let dir = suite_dir();
+    let Ok(text) = fs::read_to_string(dir.join("corpus/fixtures/rinchi-stereo-groups.json")) else {
+        println!("rinchi stereo-groups gate: no tranche recorded; skipped");
+        return;
+    };
+    let cases: Vec<serde_json::Value> = serde_json::from_str(&text).expect("valid rinchi fixtures");
+    assert!(
+        !cases.is_empty(),
+        "rinchi-stereo-groups fixture file is empty"
+    );
+
+    let mut failures = Vec::new();
+    for case in &cases {
+        let id = case["id"].as_str().expect("id");
+        let parsed = chemomer::parse_rxnfile(case["rxnfile"].as_str().expect("rxnfile"));
+        let reaction = match parsed {
+            Ok(reaction) => reaction,
+            Err(error) => {
+                failures.push(format!("{id}: {error}"));
+                continue;
+            }
+        };
+        let check = |what: &str,
+                     value: chemomer::Result<String>,
+                     recorded: Option<&str>,
+                     failures: &mut Vec<String>| {
+            let Some(recorded) = recorded else {
+                return;
+            };
+            match value {
+                Ok(assembled) if assembled == recorded => {}
+                Ok(assembled) => {
+                    failures.push(format!("{id}: {what} {assembled:?} != oracle {recorded:?}"));
+                }
+                Err(error) => {
+                    failures.push(format!("{id}: {what} errored: {error}"));
+                }
+            }
+        };
+        check(
+            "rinchi",
+            reaction.rinchi_string(),
+            case["rinchi"].as_str(),
+            &mut failures,
+        );
+        check(
+            "rauxinfo",
+            reaction.rinchi_auxinfo(),
+            case["rauxinfo"].as_str(),
+            &mut failures,
+        );
+        check(
+            "shortKey",
+            reaction.rinchi_short_key().map(|key| {
+                key.strip_prefix("Short-RInChIKey=")
+                    .map(str::to_owned)
+                    .unwrap_or(key)
+            }),
+            case["shortKey"].as_str(),
+            &mut failures,
+        );
+        if let Some(recorded_long) = case["longKey"].as_str() {
+            check(
+                "longKey",
+                reaction.rinchi_long_key().map(|key| {
+                    key.strip_prefix("Long-RInChIKey=")
+                        .map(str::to_owned)
+                        .unwrap_or(key)
+                }),
+                Some(recorded_long),
+                &mut failures,
+            );
+        }
+        if let Some(recorded_web) = case["webKey"].as_str() {
+            check(
+                "webKey",
+                reaction.rinchi_web_key().map(|key| {
+                    key.strip_prefix("Web-RInChIKey=")
+                        .map(str::to_owned)
+                        .unwrap_or(key)
+                }),
+                Some(recorded_web),
+                &mut failures,
+            );
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} rinchi stereo-groups mismatch(es):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+    println!(
+        "rinchi stereo-groups gate: {} reactions byte-exact",
+        cases.len()
+    );
+}
+
 /// The decode gate: every recorded RInChI string reads back into a
 /// reaction whose re-assembly reproduces the recording byte-for-byte —
 /// the identifier line, the RAuxInfo companion, and all three key
