@@ -6,8 +6,11 @@
 //! through the corpus's drawn-coordinate re-record, inchi-tests
 //! v0.3.42); the transcription disagreements emptied when the corpus
 //! re-recorded the fifteen broken molfiles from their own SMILES
-//! (inchi-tests v0.3.44) — the recorded exclusions are the oxyanion
-//! normalization slice (chemomer#151).
+//! (inchi-tests v0.3.44); the oxyanion slice (chemomer#151) retired
+//! when the corpus corrected its broken salt drawings — eleven rows
+//! carried misrouted M CHG indices from the merge step and citrate
+//! drew a five-valent carbon (inchi-tests v0.3.51). The triage
+//! ledger stays as the dated-debt machinery; it reads empty.
 
 use std::fs;
 use std::path::PathBuf;
@@ -55,18 +58,11 @@ fn the_smiles_reader_derives_the_recorded_identities() {
             continue;
         };
         // The triage ledger carries the dated debts (the corpus's
-        // triage.json): the oxyanion normalization rows (chemomer#151)
-        // are triaged there — the oracle keeps an explicit [O-]'s
-        // charge fixed and protonates it under the default
-        // hydrogen-add mode; the reader delocalizes the acid hydrogen
-        // over the oxygens instead. The oracle bytes on the (now
-        // correct) molfiles are that slice's spec.
+        // smiles-triage.json): a triaged row is an EXPECTED failure,
+        // and a triaged row that passes is a retirement to act on,
+        // never a silent skip.
         let triaged = triage.get(id).map(|v| !v.is_null()).unwrap_or(false);
         if triaged {
-            // The fixed-charge oxyanion normalization slice
-            // (chemomer#151): the recorded identities are the oracle's
-            // fixed-charge readings; the reader delocalizes. Expected
-            // failure until the slice lands.
             skipped_phase2.push(id.to_string());
             continue;
         }
