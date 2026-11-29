@@ -300,6 +300,13 @@ fn parse_v2000_capture(
             .trim()
             .parse()
             .map_err(|_| bad(raw))?;
+        // The reference's check_range walks each bond atom over
+        // 1..=num_atoms (mdl read paths); 0 or out-of-range indexes
+        // reject — cleanly, before the index arithmetic (the fuzz
+        // contract).
+        if from == 0 || to == 0 || from > atom_count || to > atom_count {
+            return Err(bad(raw));
+        }
         // The stereo column may be absent (9-char bond lines — the
         // corpus's merged molfiles): absent reads as none.
         let stereo: u8 = segments
@@ -701,6 +708,9 @@ fn apply_alias_lines(
             continue;
         }
         let index: usize = line[3..].trim().parse().map_err(|_| bad(line))?;
+        if index == 0 {
+            return Err(bad(line));
+        }
         let symbol = lines.get(position + 1).ok_or_else(|| bad(line))?.trim();
         let atom = atoms.get_mut(index - 1).ok_or_else(|| bad(line))?;
         let bytes = symbol.as_bytes();
@@ -766,6 +776,9 @@ fn apply_property_lines(lines: &[&str], atoms: &mut [AtomRecord]) -> Result<()> 
                 continue;
             }
             let index: usize = pair[0].parse().map_err(|_| bad(line))?;
+            if index == 0 {
+                return Err(bad(line));
+            }
             let value: i32 = pair[1].parse().map_err(|_| bad(line))?;
             let atom = atoms.get_mut(index - 1).ok_or_else(|| bad(line))?;
             if is_charge {
