@@ -755,6 +755,12 @@ fn apply_property_lines(lines: &[&str], atoms: &mut [AtomRecord]) -> Result<()> 
             continue;
         }
         let values: Vec<&str> = line[6..].split_whitespace().collect();
+        if values.is_empty() {
+            // A property line with no count field: the reference's
+            // field walk rejects it — cleanly, never by panicking
+            // (the fuzz contract).
+            return Err(bad(line));
+        }
         for pair in values[1..].chunks(2) {
             if pair.len() != 2 {
                 continue;
@@ -1513,5 +1519,22 @@ mod oracle_flavor {
         let structure = parse(GEM_WATER).expect("parses");
         assert_eq!(structure.atoms[0].charge, 0);
         assert!(structure.isotopic_h.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod property_line_edge_tests {
+    use super::*;
+
+    /// A bare `M  CHG` line (no count field) rejects cleanly — the
+    /// fuzz-found panic (values[1..] on an empty slice) stays dead.
+    #[test]
+    fn the_bare_property_line_rejects_cleanly() {
+        let molfile = "probe\n  t\n\n  1  0  0  0  0  0  0  0  0  0999 V2000\n   12.0000   12.0000    0.0000 O   0  0  0  0  0  0  0  0  0  0  0  0  0\nM  CHG\nM  END\n";
+        let error = parse(molfile).expect_err("the bare M  CHG line rejects");
+        assert!(
+            error.message().contains("M  CHG"),
+            "{error} lacks the offending line"
+        );
     }
 }
