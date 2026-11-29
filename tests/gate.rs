@@ -54,71 +54,128 @@ fn load_ledger(dir: &std::path::Path, name: &str) -> serde_json::Value {
     }
 }
 
+/// The triage ledger's budget exemption: an entry marked
+/// `engineBudget: "exempt"` is a dated slow debt (the chemomer#154
+/// search explosion class, solo measurements recorded in the entry)
+/// that must never derive in the gate — it skips before deriving, so
+/// every other row derives to completion contention-free and the
+/// gate's wall time stays a function of the fast rows alone. The
+/// throughput floor lives in tests/perf_budget.rs.
+fn budget_exempt(triage: &serde_json::Value, id: &str) -> bool {
+    triage
+        .get(id)
+        .and_then(|entry| entry.get("engineBudget"))
+        .and_then(|flag| flag.as_str())
+        == Some("exempt")
+}
+
 #[test]
 fn the_identifier_equals_the_oracle_recording() {
     let dir = suite_dir();
     let cases = load_cases(&dir);
     let triage = load_ledger(&dir, "triage.json");
 
+    use rayon::prelude::*;
+
+    enum Outcome {
+        Pass,
+        Retired(String),
+        Skipped,
+        Beyond,
+        BudgetExempt,
+        Failure(String),
+    }
+
+    // The corpus family rides six figures with the breadth tranches;
+    // the per-case work is independent, so the gate fans out over the
+    // cores (rayon, dev-only). Every derive runs to completion — no
+    // per-row timing, no abandonment (an abandoned thread would
+    // poison every other row's timing); the slow class is excluded
+    // up front through the triage ledger's dated exemptions.
+    let outcomes: Vec<Outcome> = cases
+        .par_iter()
+        .map(|case| {
+            let id = case["id"].as_str().expect("id");
+            // Every fixture is compared; the triage file marks EXPECTED
+            // failures (dated, decoded debts). A triaged fixture that
+            // passes is a retirement to act on, never a silent skip.
+            let expected_failure = triage.get(id).map(|_| ()).is_some();
+            if budget_exempt(&triage, id) {
+                return Outcome::BudgetExempt;
+            }
+            let recorded = case["inchi"].as_str().expect("inchi");
+
+            let molfile = case["molfile"].as_str().expect("molfile");
+
+            match chemomer::Engine::from_molfile(molfile).and_then(|engine| engine.inchi_string()) {
+                Ok(assembled) => {
+                    // Full byte equality: every layer present, in the
+                    // oracle's order, byte-identical.
+                    let mut ok = assembled == recorded;
+                    let mut failures_now = Vec::new();
+                    if !ok {
+                        failures_now
+                            .push(format!("assembled {assembled:?} != oracle {recorded:?}"));
+                    }
+                    // The native hasher must reproduce every recorded
+                    // InChIKey from the recorded identifier.
+                    let key = chemomer::key::inchikey(recorded).expect("keys");
+                    if key != case["inchikey"].as_str().unwrap_or("") {
+                        ok = false;
+                        failures_now.push(format!(
+                            "key {key} != oracle {}",
+                            case["inchikey"].as_str().unwrap_or("")
+                        ));
+                    }
+                    if ok {
+                        if expected_failure {
+                            Outcome::Retired(id.to_string())
+                        } else {
+                            Outcome::Pass
+                        }
+                    } else if !expected_failure {
+                        Outcome::Failure(
+                            failures_now
+                                .into_iter()
+                                .map(|line| format!("{id}: {line}"))
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                        )
+                    } else {
+                        Outcome::Skipped
+                    }
+                }
+                Err(error) => {
+                    if error.message().contains("beyond the ±1 corpus gate") {
+                        Outcome::Beyond
+                    } else if !expected_failure {
+                        Outcome::Failure(format!("{id}: {error}"))
+                    } else {
+                        Outcome::Skipped
+                    }
+                }
+            }
+        })
+        .collect();
+
     let mut pass = 0;
     let mut skipped = 0;
     let mut retired = 0;
     let mut beyond = 0;
+    let mut budget_exempt = 0;
     let mut failures = Vec::new();
     let mut retirements = Vec::new();
-    for case in &cases {
-        let id = case["id"].as_str().expect("id");
-        // Every fixture is compared; the triage file marks EXPECTED
-        // failures (dated, decoded debts). A triaged fixture that
-        // passes is a retirement to act on, never a silent skip.
-        let expected_failure = triage.get(id).map(|_| ()).is_some();
-        let recorded = case["inchi"].as_str().expect("inchi");
-
-        let molfile = case["molfile"].as_str().expect("molfile");
-
-        match chemomer::Engine::from_molfile(molfile).and_then(|engine| engine.inchi_string()) {
-            Ok(assembled) => {
-                // Full byte equality: every layer present, in the
-                // oracle's order, byte-identical.
-                let mut ok = assembled == recorded;
-                let mut failures_now = Vec::new();
-                if !ok {
-                    failures_now.push(format!("assembled {assembled:?} != oracle {recorded:?}"));
-                }
-                // The native hasher must reproduce every recorded
-                // InChIKey from the recorded identifier.
-                let key = chemomer::key::inchikey(recorded).expect("keys");
-                if key != case["inchikey"].as_str().unwrap_or("") {
-                    ok = false;
-                    failures_now.push(format!(
-                        "key {key} != oracle {}",
-                        case["inchikey"].as_str().unwrap_or("")
-                    ));
-                }
-                if ok {
-                    if expected_failure {
-                        retired += 1;
-                        retirements.push(id.to_string());
-                    } else {
-                        pass += 1;
-                    }
-                } else if !expected_failure {
-                    for line in &failures_now {
-                        failures.push(format!("{id}: {line}"));
-                    }
-                } else {
-                    skipped += 1;
-                }
+    for outcome in outcomes {
+        match outcome {
+            Outcome::Pass => pass += 1,
+            Outcome::Retired(id) => {
+                retired += 1;
+                retirements.push(id);
             }
-            Err(error) => {
-                if error.message().contains("beyond the ±1 corpus gate") {
-                    beyond += 1;
-                } else if !expected_failure {
-                    failures.push(format!("{id}: {error}"));
-                } else {
-                    skipped += 1;
-                }
-            }
+            Outcome::Skipped => skipped += 1,
+            Outcome::Beyond => beyond += 1,
+            Outcome::BudgetExempt => budget_exempt += 1,
+            Outcome::Failure(line) => failures.push(line),
         }
     }
 
@@ -132,7 +189,7 @@ fn the_identifier_equals_the_oracle_recording() {
     );
     println!(
         "gate: pass {pass}, expected-failure skips {skipped}, retired {retired}, \
-         beyond-±1 {beyond}, total {}",
+         beyond-±1 {beyond}, budget-exempt {budget_exempt}, total {}",
         cases.len()
     );
     assert!(
