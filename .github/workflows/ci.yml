@@ -49,4 +49,4 @@ jobs:
           jq -r '.[0].molfile' .inchi-tests/corpus/fixtures/identity.json > fuzz/corpus/parse_molfile/water
           jq -r '.[] | select(.id == "identity/l-alanine") | .molfile' .inchi-tests/corpus/fixtures/identity.json > fuzz/corpus/parse_molfile/alanine
           jq -r '.[0].molfile' .inchi-tests/corpus/fixtures/v3000-molfiles.json > fuzz/corpus/parse_molfile/v3000
-          cargo fuzz run parse_molfile --locked -- -max_total_time=60
+          cargo fuzz run parse_molfile -- -max_total_time=60
