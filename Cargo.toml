@@ -31,6 +31,9 @@ wasm-bindgen = { version = "0.2", optional = true }
 serde_json = "1.0"
 proptest = "1.5"
 criterion = "0.5"
+# The gates fan the corpus identity family over cores (the breadth
+# tranches take the family past six figures).
+rayon = "1.10"
 
 [[bench]]
 name = "identity"

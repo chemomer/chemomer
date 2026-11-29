@@ -14,7 +14,7 @@ jobs:
         with:
           repository: chemomer/inchi-tests
           path: .inchi-tests
-          ref: v0.3.51
+          ref: v0.3.52
       - run: echo "INCHI_TESTS=$(pwd)/.inchi-tests" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -23,4 +23,30 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - name: M1 formula-layer gate against the oracle corpus
-        run: cargo test --locked
+        # Release profile: the corpus family rides six figures with
+        # the breadth tranches, and the derives are compute-bound —
+        # the debug profile would put the gate past an hour.
+        run: cargo test --locked --release
+
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          repository: chemomer/inchi-tests
+          path: .inchi-tests
+          ref: v0.3.52
+      - run: echo "INCHI_TESTS=$(pwd)/.inchi-tests" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@nightly
+      - run: cargo install cargo-fuzz --locked
+      # A smoke run per push: the V2000 reader must accept or reject
+      # arbitrary input cleanly. Corpus molfiles seed the run so the
+      # dictionary starts real.
+      - name: Fuzz the molfile reader (60s smoke)
+        run: |
+          mkdir -p fuzz/corpus/parse_molfile
+          jq -r '.[0].molfile' .inchi-tests/corpus/fixtures/identity.json > fuzz/corpus/parse_molfile/water
+          jq -r '.[] | select(.id == "identity/l-alanine") | .molfile' .inchi-tests/corpus/fixtures/identity.json > fuzz/corpus/parse_molfile/alanine
+          jq -r '.[0].molfile' .inchi-tests/corpus/fixtures/v3000-molfiles.json > fuzz/corpus/parse_molfile/v3000
+          cargo fuzz run parse_molfile --locked -- -max_total_time=60
