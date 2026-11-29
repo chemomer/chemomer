@@ -161,8 +161,15 @@ fn bond_sign(ranks: &[u32], a: usize, b: usize, geometry: Geometry) -> Option<(c
     let ((ax, ay), (bx, by), (lx, ly), (rx, ry)) = geometry;
     // A degenerate layout cannot carry stereo — the oracle ignores
     // it exactly the same way (coordinate-free fixtures record no
-    // /b at all).
-    let degenerate = |dx: f64, dy: f64| dx * dx + dy * dy < 1e-9;
+    // /b at all). Non-finite coordinates (a NaN field a corrupt
+    // writer emitted) defeat every relation below — each comparison
+    // reads false and the sign would fall through to '+' — so the
+    // squared-distance test treats them as degenerate: NaN squared
+    // stays NaN, and !NaN.is_finite() is true.
+    let degenerate = |dx: f64, dy: f64| {
+        let squared = dx * dx + dy * dy;
+        !squared.is_finite() || squared < 1e-9
+    };
     if degenerate(bx - ax, by - ay) || degenerate(lx - ax, ly - ay) || degenerate(rx - ax, ry - ay)
     {
         return None;
@@ -296,6 +303,24 @@ mod tests {
             ),
             vec![('b', "b4-3-".to_string())]
         );
+    }
+
+    #[test]
+    fn non_finite_coordinates_carry_no_stereo() {
+        // A corrupt writer can emit NaN coordinate fields; every NaN
+        // relation reads false and the sign would fall through to '+'
+        // (the fuzz-era breadth5-289/290 divergence, chemomer#156).
+        // The oracle records no /b for such geometry.
+        let ranks = [1u32, 3, 4, 2];
+        let nan = f64::NAN;
+        let structure = butene(vec![(nan, nan), (nan, nan), (nan, nan), (nan, nan)]);
+        assert!(segments(
+            &structure,
+            &[3, 1, 1, 3],
+            &ranks,
+            crate::canonical::stereo::Emission::default()
+        )
+        .is_empty());
     }
 
     #[test]
