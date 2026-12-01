@@ -23,6 +23,7 @@
 //! molfile's multi-fragment path does; the identity-multicomponent
 //! tranche rides the SMILES gate.
 
+use crate::canonical;
 use crate::error::{err, Error, Result};
 use crate::graph::{AtomRecord, Structure};
 
@@ -521,6 +522,8 @@ fn synthesize_stereo(structure: &mut Structure) -> crate::Result<()> {
     // rewritten center-first: the perception reads the code's first
     // atom as the center.
     let parities = structure.smiles_parities.clone();
+    let center_atoms: std::collections::BTreeSet<usize> = parities.keys().copied().collect();
+    let mut triangle_placed = std::collections::BTreeSet::new();
     for (center, mark) in &parities {
         let ligands: Vec<(usize, usize)> = structure
             .bonds
@@ -554,18 +557,49 @@ fn synthesize_stereo(structure: &mut Structure) -> crate::Result<()> {
         structure.positions[*center] = (cx, 0.0);
         let angles = [90.0f64, 210.0, 330.0];
         for (slot, &neighbor) in neighbors.iter().take(3).enumerate() {
+            // A ligand another centre's triangle placed — or a marked
+            // centre itself (ring-adjacent centres bond each other) —
+            // stays where it is: moving it would scramble the earlier
+            // centre's drawn triangle. This centre's hand is restored
+            // through the wedge code instead (the deviation below).
+            if center_atoms.contains(&neighbor) || triangle_placed.contains(&neighbor) {
+                continue;
+            }
             let radians = angles[slot].to_radians();
             structure.positions[neighbor] = (cx + radians.cos(), radians.sin());
+            triangle_placed.insert(neighbor);
         }
-        let down: u8 = if *mark == 1 { 6 } else { 1 };
-        // The wedge code: 1 = up (solid), 6 = dash. The hand flips
-        // with the code; @/@@ are enantiomers, so one constant maps
-        // the pair — corpus-fitted.
-        structure.stereo_bonds.insert(wedge_index, down);
+        // The wedge bond reads center-first (the perception reads the
+        // code's first atom as the center) — before the parity
+        // evaluations, which assume it.
         let (from, to, kind) = structure.bonds[wedge_index];
         if from != *center {
             structure.bonds[wedge_index] = (*center, to, kind);
         }
+        // The wedge code: 1 = up (solid), 6 = dash. The hand flips
+        // with the code; @/@@ are enantiomers, so one constant maps
+        // the pair — fitted against the PubChem-anchored identities
+        // (chemomer#159: the flat constant realized the enantiomer's
+        // hand on every marked centre). When this triangle came out
+        // non-canonical (a reserved ligand sits where another centre
+        // put it), the drawn parity the perception reads shifts by a
+        // flip; the code XORs that deviation so the mark still
+        // realizes. Both evaluations read the same provisional code,
+        // so the difference is purely geometric.
+        let canonical_tri = {
+            let mut scratch = structure.clone();
+            scratch.positions[*center] = (cx, 0.0);
+            for (slot, &neighbor) in neighbors.iter().take(3).enumerate() {
+                let radians = angles[slot].to_radians();
+                scratch.positions[neighbor] = (cx + radians.cos(), radians.sin());
+            }
+            canonical::stereo::atom_parity(&scratch, &neighbors, wedge_index, 1)
+        };
+        let actual_bit = canonical::stereo::atom_parity(structure, &neighbors, wedge_index, 1);
+        let deviates = canonical_tri.zip(actual_bit).map_or(false, |(a, b)| a != b);
+        let fitted = if *mark == 1 { 1u8 } else { 6 };
+        let down: u8 = if deviates && fitted == 1 { 6 } else if deviates { 1 } else { fitted };
+        structure.stereo_bonds.insert(wedge_index, down);
     }
     structure.smiles_parities.clear();
     structure.bond_directions.clear();
@@ -984,7 +1018,8 @@ fn tetra_hand(trio: &[usize], wedge: usize, code: u8, order: &[usize]) -> i32 {
 /// The parity token for a center: pick @ or @@ so the RE-READ's
 /// synthesis reproduces the drawn hand. The re-read lays the trio in
 /// the written (creation) order and wedges the first non-parent
-/// ligand; its code comes from the token (6 for @, 1 for @@).
+/// ligand; its code comes from the token (1 for @, 6 for @@ — the
+/// reader's anchored hand constant, chemomer#159).
 #[allow(clippy::too_many_arguments)]
 fn chirality_token_for(
     component: &Structure,
@@ -1015,7 +1050,7 @@ fn chirality_token_for(
         .copied()
         .find(|&ligand| Some(ligand) != Some(parent[atom]) && ligand != atom)
         .unwrap_or(wedge_original);
-    for (token, token_code) in [("@", 6u8), ("@@", 1u8)] {
+    for (token, token_code) in [("@", 1u8), ("@@", 6u8)] {
         let hand = tetra_hand(&written, wedge_reread, token_code, &written);
         if hand == target {
             return token;
