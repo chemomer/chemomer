@@ -45,6 +45,8 @@ pub fn read(input: &str) -> Result<Structure> {
             stack: Vec::new(),
             rings: std::collections::HashMap::new(),
             aromatic_markers: Vec::new(),
+            ligand_orders: std::collections::BTreeMap::new(),
+            pending_ring_slots: std::collections::BTreeMap::new(),
         };
         walk.formula(capture.root())?;
         if let Some(digit) = walk.rings.keys().next() {
@@ -54,7 +56,7 @@ pub fn read(input: &str) -> Result<Structure> {
             return err("smiles: no atoms");
         }
         fold_isotopic_hydrogens(&mut walk.structure);
-        synthesize_stereo(&mut walk.structure)?;
+        synthesize_stereo(&mut walk.structure, &walk.ligand_orders)?;
         Ok(walk.structure)
     })
 }
@@ -159,6 +161,19 @@ struct Walk<'a> {
     rings: std::collections::HashMap<u32, (usize, Option<u32>, Option<u8>)>,
     /// Aromatic markers by atom index (the lowercase organic subset).
     aromatic_markers: Vec<bool>,
+    /// Each atom's ligands in SMILES semantic order (the order the
+    /// ligands attach in the token stream: the previous atom, the
+    /// ring-closure digits in order, the branches in order, the
+    /// continuation). The @/@@ marks are defined over this order; the
+    /// bond creation order differs from it whenever a ring bond
+    /// closes late (at the closing atom's token), which flips the
+    /// hand the synthesis realizes (chemomer#159's row-22 class).
+    /// Ring openings record the slot they opened at; the closure
+    /// inserts the partner there.
+    ligand_orders: std::collections::BTreeMap<usize, Vec<usize>>,
+    /// The ring-open slots awaiting their partners: (opening atom,
+    /// the slot index in the opening atom's ligand order) by digit.
+    pending_ring_slots: std::collections::BTreeMap<u32, (usize, usize)>,
 }
 
 impl<'a> Walk<'a> {
@@ -396,6 +411,13 @@ impl<'a> Walk<'a> {
             if let Some(direction) = self.pending_direction.take() {
                 self.structure.bond_directions.insert(bond_index, direction);
             }
+            // The semantic ligand order: the previous atom is the new
+            // atom's first ligand; the new atom attaches to the
+            // previous atom's ligand list at the token position (the
+            // continuation, or a branch's first atom — the walk
+            // processes tokens linearly).
+            self.ligand_orders.entry(index).or_default().push(previous);
+            self.ligand_orders.entry(previous).or_default().push(index);
         }
         if parity != 0 {
             self.structure.smiles_parities.insert(index, parity);
@@ -430,9 +452,24 @@ impl<'a> Walk<'a> {
                 if let Some(direction) = direction.or(open_direction) {
                     self.structure.bond_directions.insert(bond_index, direction);
                 }
+                // The semantic ligand order: the closing atom's digit
+                // sits in its own token (append at the closure);
+                // the opening atom's digit sat in ITS token — insert
+                // the partner at the recorded opening slot.
+                self.ligand_orders
+                    .entry(current)
+                    .or_default()
+                    .push(open_atom);
+                if let Some((open_atom_slot, slot)) = self.pending_ring_slots.remove(&value) {
+                    let order = self.ligand_orders.entry(open_atom_slot).or_default();
+                    let slot = slot.min(order.len());
+                    order.insert(slot, current);
+                }
             }
             None => {
                 self.rings.insert(value, (current, explicit, direction));
+                let slot = self.ligand_orders.entry(current).or_default().len();
+                self.pending_ring_slots.insert(value, (current, slot));
             }
         }
         Ok(())
@@ -488,7 +525,10 @@ fn parse_chirality(text: &str) -> crate::Result<u8> {
 /// ligand triangles and the marked bonds' substituents carry
 /// geometry. Both marker maps clear — the structure then looks to
 /// the pipeline exactly like a drawn molfile.
-fn synthesize_stereo(structure: &mut Structure) -> crate::Result<()> {
+fn synthesize_stereo(
+    structure: &mut Structure,
+    ligand_orders: &std::collections::BTreeMap<usize, Vec<usize>>,
+) -> crate::Result<()> {
     if structure.smiles_parities.is_empty() && structure.bond_directions.is_empty() {
         return Ok(());
     }
@@ -597,10 +637,37 @@ fn synthesize_stereo(structure: &mut Structure) -> crate::Result<()> {
         };
         let actual_bit = canonical::stereo::atom_parity(structure, &neighbors, wedge_index, 1);
         let deviates = canonical_tri.zip(actual_bit).is_some_and(|(a, b)| a != b);
+        // The semantic-order delta: the @/@@ marks are defined over
+        // the SMILES semantic ligand order (previous atom, ring
+        // digits in order, branches in order, continuation); the
+        // recipe's slots and the perception's composition run in
+        // BOND order. The two orders differ exactly when a ring bond
+        // closed late (at the closing atom's token), and the
+        // reordering's parity flips the hand the mark asks for
+        // (chemomer#159's row-22 class: the ring-adjacent pair read
+        // the enantiomer on both synthesis paths). Fold the delta
+        // into the code with the geometric deviation.
+        let order_delta = ligand_orders.get(center).map_or(0u32, |semantic| {
+            let bond_position: Vec<usize> = neighbors
+                .iter()
+                .map(|ligand| semantic.iter().position(|&candidate| candidate == *ligand))
+                .collect::<Option<Vec<_>>>()
+                .unwrap_or_default();
+            let mut inversions = 0usize;
+            for i in 0..bond_position.len() {
+                for later in (i + 1)..bond_position.len() {
+                    if bond_position[i] > bond_position[later] {
+                        inversions += 1;
+                    }
+                }
+            }
+            (inversions % 2) as u32
+        });
+        let flip = deviates ^ (order_delta == 1);
         let fitted = if *mark == 1 { 1u8 } else { 6 };
-        let down: u8 = if deviates && fitted == 1 {
+        let down: u8 = if flip && fitted == 1 {
             6
-        } else if deviates {
+        } else if flip {
             1
         } else {
             fitted
