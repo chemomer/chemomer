@@ -94,8 +94,14 @@ struct HfreeCanon {
 fn hfree_canonical(adjacency: &[Vec<usize>], invariants: &[(u16, u16)]) -> HfreeCanon {
     let mut initial = Partition::initial(invariants);
     initial.refine(adjacency);
-    // The plain walk keeps the reference's no-skip candidate order:
-    // its first-leaf tie-breaks are what the corpus was won with.
+    // The theta skip is the reference's own L14 in every CanonGraph
+    // walk: candidates a witnessed automorphism already covers root
+    // subtrees of automorphic images — identical full tables, no new
+    // verdicts, no new orbit unions beyond theta's classes — and the
+    // reference skips them in the plain canonicalization too. The
+    // chemomer#154 explosion rows are exactly the shape the skip
+    // collapses: near-discrete invariants over symmetric branched
+    // trees, where the no-skip walk descends near-exhaustively.
     hfree_canonical_bounded(
         adjacency,
         initial,
@@ -103,7 +109,7 @@ fn hfree_canonical(adjacency: &[Vec<usize>], invariants: &[(u16, u16)]) -> Hfree
         true,
         adjacency,
         &[],
-        false,
+        true,
         Tables::Plain,
     )
 }
@@ -504,12 +510,36 @@ fn descend_hfree_stereo(
                             // (minimizing) ordering: witnessed on the
                             // dichlorobutane pair, whose table-equal
                             // terminals the stereo rows split.
-                            super::stereo::terminal_rows(centers, partition.ranks(), flip)
-                                < super::stereo::terminal_rows(
-                                    centers,
-                                    best_partition.ranks(),
-                                    flip,
-                                )
+                            let stereo_order =
+                                super::stereo::terminal_rows(centers, partition.ranks(), flip).cmp(
+                                    &super::stereo::terminal_rows(
+                                        centers,
+                                        best_partition.ranks(),
+                                        flip,
+                                    ),
+                                );
+                            if stereo_order == std::cmp::Ordering::Equal
+                                && table.entries() == best_table.entries()
+                            {
+                                // The reference's L10 joins theta from
+                                // the best leaf's isomorphisms too
+                                // (bZetaIsomorph's rho path): the
+                                // best-equality witnesses fill theta
+                                // where the first leaf's images walk
+                                // late — on ring-symmetric structures
+                                // they decide which automorphic
+                                // optimum the walk explores first, and
+                                // with it the parity composition the
+                                // winner verdict speaks (the chemomer#154
+                                // row-22 class).
+                                for position in 0..adjacency.len() {
+                                    state.orbits.union(
+                                        best_partition.at_number()[position],
+                                        partition.at_number()[position],
+                                    );
+                                }
+                            }
+                            stereo_order == std::cmp::Ordering::Less
                         }
                     }
                 }
@@ -519,9 +549,18 @@ fn descend_hfree_stereo(
             }
         }
         Some((start, end)) => {
+            // The reference's L14 (the theta skip covers
+            // backtracking-iterated candidates; a freshly entered
+            // cell's first vertex descends unconditionally): candidates
+            // the witnessed automorphisms already cover root subtrees
+            // of automorphic images — identical tables, no new
+            // verdicts, no new witnesses beyond theta's classes.
             let mut candidates: Vec<usize> = partition.at_number()[start..end].to_vec();
             candidates.sort_unstable();
-            for v in candidates {
+            for (index, &v) in candidates.iter().enumerate() {
+                if index > 0 && state.orbits.representative(v) != v {
+                    continue;
+                }
                 let mut branch = partition.clone();
                 branch.individualize(adjacency, v);
                 descend_hfree_stereo(&branch, adjacency, centers, flip, state);
@@ -640,7 +679,25 @@ fn descend_stereo(
                                             // dichlorobutane pair, whose
                                             // table-equal terminals the
                                             // stereo rows split.
-                                            stereo_rows(partition) < stereo_rows(best_partition)
+                                            let stereo_order = stereo_rows(partition)
+                                                .cmp(&stereo_rows(best_partition));
+                                            if stereo_order == std::cmp::Ordering::Equal
+                                                && table.entries() == best_table.entries()
+                                                && counts(partition) == counts(best_partition)
+                                            {
+                                                // The reference's L10 rho
+                                                // path: the best leaf's
+                                                // isomorphisms witness
+                                                // theta too (see
+                                                // descend_hfree_stereo).
+                                                for position in 0..adjacency.len() {
+                                                    orbits.union(
+                                                        best_partition.at_number()[position],
+                                                        partition.at_number()[position],
+                                                    );
+                                                }
+                                            }
+                                            stereo_order == std::cmp::Ordering::Less
                                         }
                                     }
                                 }
@@ -1072,21 +1129,28 @@ fn descend_hfree(
         None => {
             let leaf = resolved_leaf(partition, refine_adjacency, atom_bound);
             let table = tables.build(leaf.ranks(), adjacency);
+            let mut union_into = |other: &Partition| {
+                // Automorphic image witness: the FULL-layer identity
+                // (the reference's CtFullCompare reading zero — the
+                // isomorphism whose mapping joins theta; the
+                // reference's L10 covers both the first leaf and the
+                // best leaf, and the best-equality witnesses are what
+                // fill theta on symmetric structures where the first
+                // leaf's images walk late). Table-equal AND
+                // hydrogen-equal terminals only: terminals equal on
+                // the connection rows alone need not be automorphic,
+                // and unioning them would hide branches the
+                // reference explores.
+                for position in 0..adjacency.len() {
+                    state
+                        .orbits
+                        .union(other.at_number()[position], leaf.at_number()[position]);
+                }
+            };
             if let Some(first) = &state.first {
                 let first_table = tables.build(first.ranks(), adjacency);
                 if table.identical(&first_table) {
-                    // Automorphic image of the first terminal: merge
-                    // the position-wise mapping into the orbits. The
-                    // witness is the FULL-layer identity (the
-                    // reference's CtFullCompare reading zero) —
-                    // terminals equal on the connection rows alone
-                    // need not be automorphic, and unioning them
-                    // would hide branches the reference explores.
-                    for position in 0..adjacency.len() {
-                        state
-                            .orbits
-                            .union(first.at_number()[position], leaf.at_number()[position]);
-                    }
+                    union_into(first);
                 }
                 if tracing() {
                     eprintln!(
@@ -1106,8 +1170,14 @@ fn descend_hfree(
             let better = match &state.best {
                 None => true,
                 Some(best_partition) => {
-                    table.compare_layered(&tables.build(best_partition.ranks(), adjacency))
-                        == std::cmp::Ordering::Greater
+                    let order =
+                        table.compare_layered(&tables.build(best_partition.ranks(), adjacency));
+                    if order == std::cmp::Ordering::Equal
+                        && table.identical(&tables.build(best_partition.ranks(), adjacency))
+                    {
+                        union_into(best_partition);
+                    }
+                    order == std::cmp::Ordering::Greater
                 }
             };
             if better {
