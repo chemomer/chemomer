@@ -64,6 +64,13 @@ pub struct FixedH {
     /// corpus speaks it wherever the main block's verdict adopted its
     /// inverted pass (`it:im`).
     pub inverted: bool,
+    /// The fixed-H stereo verdict's own inversion sign — the
+    /// reference's nCompInv2Abs over the fixed-H pass's stereo rows
+    /// (`-1` the inverted pass won and was adopted, `1` the absolute
+    /// rows stand, `0` the rows tie). The /f identifier's /m digit
+    /// speaks it (str_StereoAbsInv), the same rule the main layers
+    /// carry; zero on every non-stereo path.
+    pub stereo_sign: i32,
 }
 
 /// The fixed-H deltas (ichican2.c:6256-6272) between the working
@@ -103,6 +110,7 @@ pub fn analyze(
     let total_charge = snapshot.total_charge();
     let formula = hill_formula(snapshot);
     let inverted = !centers.is_empty() && main_inverted;
+    let mut stereo_sign = 0i32;
 
     // The fixed-H canonicalization proper runs when the mobile-H
     // representation carries REGISTERED t-groups (nLenLinearCTTautomer
@@ -160,7 +168,7 @@ pub fn analyze(
             // The stereo-informed fixed-H numbering (the TAUT_NON
             // pass's nCanonOrdStereo): the seeded search with the
             // stereo rows appended, both parities, winner adopted.
-            let (ranks, symmetry, inverted_pass) = fixed_h_search_stereo(
+            let (ranks, symmetry, sign) = fixed_h_search_stereo(
                 &adjacency,
                 &invariants,
                 &base_symmetry,
@@ -169,7 +177,7 @@ pub fn analyze(
                 centers,
             );
             assert_fixed_h_consistency(&adjacency, &ranks, &notaut_ranks)?;
-            let _ = inverted_pass;
+            stereo_sign = sign;
             (ranks, symmetry)
         }
     };
@@ -181,6 +189,7 @@ pub fn analyze(
         formula,
         total_charge,
         inverted,
+        stereo_sign,
     })
 }
 
@@ -398,7 +407,7 @@ fn fixed_h_search_stereo(
     notaut: &[u32],
     deltas: &[i32],
     centers: &[(usize, Vec<usize>, u32)],
-) -> (Vec<u32>, Vec<u32>, bool) {
+) -> (Vec<u32>, Vec<u32>, i32) {
     let run = |flip: bool| {
         let state = fixed_h_search(
             adjacency,
@@ -442,9 +451,9 @@ fn fixed_h_search_stereo(
         }
     }
     if sign < 0 {
-        (inv_ranks, inv_symmetry, true)
+        (inv_ranks, inv_symmetry, sign)
     } else {
-        (abs_ranks, abs_symmetry, false)
+        (abs_ranks, abs_symmetry, sign)
     }
 }
 
