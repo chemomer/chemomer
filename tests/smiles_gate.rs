@@ -30,6 +30,10 @@ fn the_smiles_reader_derives_the_recorded_identities() {
         "corpus/fixtures/identity-breadth.json",
         "corpus/fixtures/identity-metal.json",
         "corpus/fixtures/identity-multicomponent.json",
+        // The PubChem-anchored stereo tranche (inchi-tests v0.3.54):
+        // the reader gate over the truth-recorded chiral rows — the
+        // stereo blind spot (chemomer#159) closed reader-side.
+        "corpus/fixtures/identity-pubchem-stereo.json",
     ] {
         let Ok(text) = fs::read_to_string(dir.join(name)) else {
             return; // the corpus checkout gates in CI
@@ -109,17 +113,20 @@ fn the_smiles_reader_derives_the_recorded_identities() {
 
 #[test]
 fn the_smiles_reader_derives_the_stereo_markers() {
-    // The phase-2 markers ride through: the alanine enantiomers match
-    // the oracle bytes (the corpus gate runs them now), and the E/Z
+    // The phase-2 markers ride through: the alanine enantiomers speak
+    // the PubChem truth (chemomer#159 — the reader's hand constant was
+    // fitted against the anchored identities; the corpus's historical
+    // recordings carried the writer-flipped strings and ride the
+    // triage ledger until the writer wave re-records), and the E/Z
     // spellings split the /b signs the coordinate drawings record.
     for (input, oracle) in [
         (
             "N[C@@H](C)C(=O)O",
-            "InChI=1S/C3H7NO2/c1-2(4)3(5)6/h2H,4H2,1H3,(H,5,6)/t2-/m1/s1",
+            "InChI=1S/C3H7NO2/c1-2(4)3(5)6/h2H,4H2,1H3,(H,5,6)/t2-/m0/s1",
         ),
         (
             "N[C@H](C)C(=O)O",
-            "InChI=1S/C3H7NO2/c1-2(4)3(5)6/h2H,4H2,1H3,(H,5,6)/t2-/m0/s1",
+            "InChI=1S/C3H7NO2/c1-2(4)3(5)6/h2H,4H2,1H3,(H,5,6)/t2-/m1/s1",
         ),
     ] {
         let engine = chemomer::Engine::from_smiles(input).expect("reads");

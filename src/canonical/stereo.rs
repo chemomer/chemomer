@@ -220,7 +220,7 @@ fn inversions(sequence: &[usize]) -> usize {
 /// is the sign of the triple product of ligands 1, 2, and the H
 /// (negative = odd), inverted once because the H was appended last.
 /// `None` for degenerate geometry.
-fn atom_parity(
+pub(crate) fn atom_parity(
     structure: &Structure,
     ligands: &[usize],
     wedge_bond: usize,

@@ -69,7 +69,7 @@ fn segments_of(structure: &Structure, options: &Options) -> Vec<(char, String)> 
         Some(verdict) => (verdict.ranks.clone(), verdict.symmetry.clone()),
         None => (base_ranks.clone(), symmetry),
     };
-    let segments = canonical::stereo::segments(
+    let mut segments = canonical::stereo::segments(
         structure,
         &counts,
         &ranks,
@@ -77,6 +77,28 @@ fn segments_of(structure: &Structure, options: &Options) -> Vec<(char, String)> 
         &ligand_symmetry,
         emission,
     );
+    // The /m digit is the inversion verdict (the reference's
+    // str_StereoAbsInv over nCompInv2Abs): "1" when the inverted
+    // pass's rows won and were adopted, "0" when the absolute rows
+    // stand, absent when the rows tie (SP3_ONLY — the meso/trivial
+    // case; the /s drops with it). The first-parity proxy inside
+    // segments() matched single-centre corpus rows but cannot speak
+    // the winner verdict (chemomer#159: same-shape rows take both
+    // digits).
+    if let Some(verdict) = &verdict {
+        if segments.iter().any(|(kind, _)| *kind == 't') {
+            let inversion = match verdict.sign {
+                0 => None,
+                s if s < 0 => Some(('m', "m1".to_string())),
+                _ => Some(('m', "m0".to_string())),
+            };
+            segments.retain(|(kind, _)| *kind == 't');
+            if let Some(inversion) = inversion {
+                segments.push(inversion);
+                segments.push(('s', "s1".to_string()));
+            }
+        }
+    }
     let stereo_type = options.requested_stereo_type();
     if stereo_type.is_none() {
         return segments;

@@ -34,6 +34,15 @@ fn the_smiles_writer_stabilises_and_preserves_the_recorded_identities() {
     if cases.is_empty() {
         return;
     }
+    // The dated-debt ledger (the reader gate's smiles-triage.json)
+    // rides here too: a triaged row's recording is an EXPECTED
+    // mismatch (the writer-class flipped strings) and retires from
+    // this gate when the corpus re-records — never a silent skip.
+    let triaged: serde_json::Map<String, serde_json::Value> =
+        match fs::read_to_string(dir.join("corpus/smiles-triage.json")) {
+            Ok(text) => serde_json::from_str(&text).expect("valid ledger"),
+            Err(_) => Default::default(),
+        };
 
     const KEKULE_RESIDUAL: [&str; 0] = [];
 
@@ -64,6 +73,10 @@ fn the_smiles_writer_stabilises_and_preserves_the_recorded_identities() {
             continue;
         };
         if TRANSCRIPTION_DISAGREEMENTS.contains(&id) || KEKULE_RESIDUAL.contains(&id) {
+            skipped.push(id.to_string());
+            continue;
+        }
+        if triaged.get(id).map(|v| !v.is_null()).unwrap_or(false) {
             skipped.push(id.to_string());
             continue;
         }
