@@ -247,6 +247,23 @@ impl FixedHLayer {
             &ligand_symmetry,
             emission,
         ));
+        // The /f identifier's /m digit is the fixed-H verdict's own
+        // inversion sign (the reference's str_StereoAbsInv over the
+        // fixed-H pass's nCompInv2Abs — the same rule the main layers
+        // carry): "1" when the inverted pass won and was adopted, "0"
+        // when the absolute rows stand, absent when the rows tie. The
+        // first-parity proxy inside segments() coincided on the corpus
+        // rows but cannot speak the verdict (chemomer#159).
+        if self.fixed.stereo_sign != 0 && segments.iter().any(|(kind, _)| *kind == 't') {
+            let digit = if self.fixed.stereo_sign < 0 {
+                "m1"
+            } else {
+                "m0"
+            };
+            segments.retain(|(kind, _)| *kind == 't');
+            segments.push(('m', digit.to_string()));
+            segments.push(('s', "s1".to_string()));
+        }
         Ok(segments)
     }
 

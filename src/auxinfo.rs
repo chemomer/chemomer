@@ -913,6 +913,7 @@ mod tests {
             formula: "C2H4O2".to_string(),
             total_charge: 0,
             inverted: false,
+            stereo_sign: 0,
         };
         let fields = fixed_pass_fields(&working, &fixed, "1,2,3,4", "");
         assert_eq!(fields.numbering, "m");
@@ -928,6 +929,7 @@ mod tests {
             formula: "H2O4S".to_string(),
             total_charge: 0,
             inverted: false,
+            stereo_sign: 0,
         };
         let fields = fixed_pass_fields(&working, &fixed, "1,2,3,4", "");
         assert_eq!(fields.numbering, "2,3,1,4");
@@ -941,6 +943,7 @@ mod tests {
             formula: "C2H4O2".to_string(),
             total_charge: 0,
             inverted: false,
+            stereo_sign: 0,
         };
         let fields = fixed_pass_fields(&working, &fixed, "1,2,3,4", "(3,4)");
         assert_eq!(fields.numbering, "m");
