@@ -14,7 +14,7 @@ jobs:
         with:
           repository: chemomer/inchi-tests
           path: .inchi-tests
-          ref: v0.3.54
+          ref: v0.3.55
       - run: echo "INCHI_TESTS=$(pwd)/.inchi-tests" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -36,7 +36,7 @@ jobs:
         with:
           repository: chemomer/inchi-tests
           path: .inchi-tests
-          ref: v0.3.54
+          ref: v0.3.55
       - run: echo "INCHI_TESTS=$(pwd)/.inchi-tests" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@nightly
       - run: cargo install cargo-fuzz --locked
