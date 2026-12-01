@@ -596,9 +596,15 @@ fn synthesize_stereo(structure: &mut Structure) -> crate::Result<()> {
             canonical::stereo::atom_parity(&scratch, &neighbors, wedge_index, 1)
         };
         let actual_bit = canonical::stereo::atom_parity(structure, &neighbors, wedge_index, 1);
-        let deviates = canonical_tri.zip(actual_bit).map_or(false, |(a, b)| a != b);
+        let deviates = canonical_tri.zip(actual_bit).is_some_and(|(a, b)| a != b);
         let fitted = if *mark == 1 { 1u8 } else { 6 };
-        let down: u8 = if deviates && fitted == 1 { 6 } else if deviates { 1 } else { fitted };
+        let down: u8 = if deviates && fitted == 1 {
+            6
+        } else if deviates {
+            1
+        } else {
+            fitted
+        };
         structure.stereo_bonds.insert(wedge_index, down);
     }
     structure.smiles_parities.clear();
