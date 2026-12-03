@@ -5,13 +5,15 @@
 //! charge < 0) so the standardized skeleton reads as the conjugate
 //! form; the shifted protons surface later as the /p layer.
 //!
-//! Scope of this slice: the SIMPLE variants (5.1a SimpleRemoveHplusNPO,
-//! 5.2a SimpleRemoveAcidicProtons, SimpleAddAcidicProtons) with the
+//! The SIMPLE variants (5.1a SimpleRemoveHplusNPO, 5.2a
+//! SimpleRemoveAcidicProtons, SimpleAddAcidicProtons) carry the
 //! reference's priority masks (AR_SIMPLE/AA_SIMPLE step 1; steps 2-3
 //! are compiled out under AR_ANY_OH=0/AA_ANY_O_Minus=0). The HARD
-//! variants (BNS-checked removal, TECHMAN 5.1b/5.2b, on under
-//! bTgFlagHardAddRenProtons=1) are pending; they extend the same
-//! classification with alt-path tests.
+//! variants (TECHMAN 5.1b/5.2b, on under bTgFlagHardAddRenProtons=1)
+//! extend the same classification with the BNS alt-path rides: the
+//! proton (and the pi alternation it rides) moves along the path the
+//! balanced-network search finds, over a skeleton that refuses the
+//! SetForbiddenEdges bonds, under the type_TACN H <-> (-) guards.
 
 use crate::graph::Structure;
 
@@ -609,6 +611,11 @@ pub(crate) struct ProtonContext {
     pub(crate) bonds: Vec<(usize, usize, i32)>,
     pub(crate) h: Vec<u32>,
     pub(crate) charge: Vec<i32>,
+    /// Per bond, the reference's BNS_EDGE_FORBIDDEN_MASK (the
+    /// SetForbiddenEdges and fix_special_bonds marks) its searches
+    /// never cross; empty until a pass that rides the skeleton fills
+    /// it from the structure.
+    pub(crate) forbidden: Vec<bool>,
 }
 
 impl ProtonContext {
@@ -638,7 +645,23 @@ impl ProtonContext {
                 .collect(),
             h: structure.hydrogens(),
             charge: structure.atoms.iter().map(|atom| atom.charge).collect(),
+            forbidden: Vec::new(),
         }
+    }
+
+    /// The forbidden-bond marks the (DE)PROTONATION's searches read:
+    /// the reference sets them on the BNS (ichi_bns.c 5466) before
+    /// RemoveNPProtonsAndAcidCharges runs, over the structure as it
+    /// stands at that point.
+    pub(crate) fn load_forbidden(&mut self, structure: &Structure) {
+        let hydrogens = self.h.clone();
+        self.forbidden = crate::canonical::tautomer::forbidden_bonds(structure, &hydrogens);
+    }
+
+    /// The bond's forbidden mark (a bond list built before the marks
+    /// were loaded reads unmarked).
+    fn bond_forbidden(&self, index: usize) -> bool {
+        self.forbidden.get(index).copied().unwrap_or(false)
     }
 
     fn valence(&self, atom: usize) -> usize {
@@ -1014,6 +1037,10 @@ pub struct StandardizedProtons {
 /// changed.
 pub fn standardize(structure: &Structure) -> Option<StandardizedProtons> {
     let mut context = ProtonContext::new(structure);
+    // The forbidden-bond marks precede the (DE)PROTONATION in the
+    // reference (ichi_bns.c 5466 → 5551): every hard ride below runs
+    // over a skeleton that refuses them.
+    context.load_forbidden(structure);
     let initial = totals(&context);
     if initial[attot::NUM_CHARGES] == 0 {
         return None;
@@ -1081,6 +1108,22 @@ pub fn standardize(structure: &Structure) -> Option<StandardizedProtons> {
         removed += moved;
         moved_bonds.extend(bonds);
         hard_moved |= moved > 0;
+    } else if after[attot::TOT_CHARGE] < 0 {
+        // 5.2b (negative): the HARD acidic add (HardAddAcidicProtons
+        // under the same bAllowHardRemove): when the simple masks
+        // cannot drain the negative total, the other-anion's charge
+        // still rides the skeleton onto the acidic =O star (the
+        // REM_PROTON route over the two anion stars), and the driver's
+        // follow-up simple pass protonates the =O(-) the route
+        // created. The ride's own H book is balanced (hydrogens only
+        // shuffle across the t-group): the added proton is the simple
+        // pass's.
+        let (moved, bonds) = hard_add_acidic_protons(&mut context, -after[attot::TOT_CHARGE]);
+        moved_bonds.extend(bonds);
+        hard_moved |= moved > 0;
+        if moved > 0 {
+            added += simple_add_acidic_protons(&mut context, moved as i64);
+        }
     }
 
     if removed == 0 && added == 0 {
@@ -1095,8 +1138,22 @@ pub fn standardize(structure: &Structure) -> Option<StandardizedProtons> {
             removed_protons: 0,
             added_protons: 0,
             bonds: moved_bonds,
-            hard_moved: false,
+            hard_moved,
         });
+    }
+    if std::env::var_os("INCHI_TRACE_PROTON").is_some() {
+        let charges: Vec<String> = context
+            .charge
+            .iter()
+            .enumerate()
+            .filter(|(_, &q)| q != 0)
+            .map(|(i, &q)| format!("{}:{q}", i + 1))
+            .collect();
+        eprintln!(
+            "STANDARDIZE removed={removed} added={added} hard={hard_moved} charges=[{}] bonds={:?}",
+            charges.join(","),
+            moved_bonds
+        );
     }
     Some(StandardizedProtons {
         h: context.h,
@@ -1133,8 +1190,20 @@ const PR_HARD_MSK_OS: u32 = atbit::COH
     | atbit::N_O_MINUS;
 /// PR_HARD_TYP_H: ATTYP_N | ATTYP_OS — the N class plus the acidic
 /// CO/S, OO, ZOO, NO and other-ZO classes (NOT the plain O-minus).
+/// PR_HARD_TYP_H: ATTYP_N | ATTYP_OS — the N class plus the acidic
+/// CO/S, OO, ZOO, NO and other-ZO classes (NOT the plain O-minus).
 const PR_HARD_TYP_H: u16 =
     att::ATOM_N | att::ACIDIC_CO | att::ACIDIC_S | att::OO | att::ZOO | att::NO | att::OTHER_ZO;
+/// KNOWN_ACIDIC_TYPE (ichi_bns.c 174): the atom types a (-) group's
+/// creation marks type_TACN — H(+) moves freely on them.
+const KNOWN_ACIDIC: u16 = att::ACIDIC_CO | att::ACIDIC_S | att::OO | att::ZOO | att::NO;
+
+/// Per atom: the type_TACN mark's condition.
+fn acidic_atoms(context: &ProtonContext) -> Vec<bool> {
+    (0..context.element.len())
+        .map(|atom| atom_charge_type(context, atom).0 & KNOWN_ACIDIC != 0)
+        .collect()
+}
 
 /// HardRemoveHplusNP (TECHMAN 5.1b, bCancelChargesAlways=1): while a
 /// REM_PROTON route runs from the PR_HARD H-star to the (+) charge
@@ -1151,75 +1220,22 @@ const PR_HARD_TYP_H: u16 =
 /// Every pass re-reads both stars from the updated H/charge/bond
 /// state.
 fn hard_remove_hplus_np(context: &mut ProtonContext) -> (u32, Vec<(usize, usize, u32, u8)>) {
-    let n = context.element.len();
     let mut rounds = 0;
     let mut all_moved: Vec<(usize, usize, u32, u8)> = Vec::new();
     loop {
-        // The (+) charge group: N-classed MSK_NP atoms at charge 0 or
-        // +1 (CreateCGroupInBnStruct's OPPOSITE_CHARGE_IN_CGROUP=0
-        // gate); the charged member's star edge flows 0, the neutral
-        // members' flow 1.
-        let plus: Vec<(usize, bool)> = (0..n)
-            .filter_map(|atom| {
-                let (typ, mask) = atom_charge_type(context, atom);
-                if typ & att::ATOM_N == 0 || mask & PR_HARD_MSK_NP == 0 {
-                    return None;
-                }
-                match context.charge[atom] {
-                    0 => Some((atom, false)),
-                    1 => Some((atom, true)),
-                    _ => None,
-                }
-            })
-            .collect();
-        // The H-star: the PR_HARD classes under the
-        // CreateTGroupInBnStruct gates — the neutral-valence break
-        // ends the membership scan, the per-member edge reads
-        // cap = neutral valence - bonds (raised for -NH2-) and
-        // flow = the capped hydrogen count.
-        let mut h_star: Vec<(usize, i32, i32)> = Vec::new();
-        for atom in 0..n {
-            let (typ, mask) = atom_charge_type(context, atom);
-            if typ & PR_HARD_TYP_H == 0 || mask & (PR_HARD_MSK_NP | PR_HARD_MSK_OS) == 0 {
-                continue;
-            }
-            let neutral_valence =
-                context.cbv2[atom] / 2 + context.h[atom] as i32 - context.charge[atom];
-            if !matches!(neutral_valence, 2 | 3) {
-                break;
-            }
-            let valence = context.neighbors[atom].len() as i32;
-            let mut cap = neutral_valence - valence;
-            if neutral_valence == 3 && valence > 1 {
-                cap += 1;
-            }
-            let flow = cap.min(context.h[atom] as i32);
-            h_star.push((atom, cap, flow));
-        }
+        let plus = plus_group(context);
+        let h_star = hard_h_star(context);
         if plus.is_empty() || h_star.is_empty() {
             break;
         }
         // The ride network: the skeleton at the standard flow
         // convention, then the three stars in the reference's
         // creation order — (+) group, (-) group, H-group.
-        let bonds: Vec<(usize, usize, i32)> = context
-            .bonds
-            .iter()
-            .map(|&(from, to, order2)| {
-                let flow = match order2 {
-                    4 => 1,
-                    6 => 2,
-                    _ => 0,
-                };
-                (from, to, flow)
-            })
-            .collect();
-        let max_flow: Vec<i32> = (0..n)
-            .map(|atom| (context.cbv2[atom] / 2 - context.neighbors[atom].len() as i32).max(0))
-            .collect();
+        let bonds = skeleton_flows(context);
+        let max_flow = skeleton_caps(context);
         // The (-) group: the same PR_HARD classes at charge 0 or -1,
         // without the H-star's valence gates.
-        let minus: Vec<(usize, bool)> = (0..n)
+        let minus: Vec<(usize, bool)> = (0..context.element.len())
             .filter_map(|atom| {
                 let (typ, mask) = atom_charge_type(context, atom);
                 if typ & PR_HARD_TYP_H == 0 || mask & (PR_HARD_MSK_NP | PR_HARD_MSK_OS) == 0 {
@@ -1239,6 +1255,7 @@ fn hard_remove_hplus_np(context: &mut ProtonContext) -> (u32, Vec<(usize, usize,
                 plus,
                 minus,
                 h_star,
+                acidic: acidic_atoms(context),
             });
         let ride = crate::canonical::bns::star_ride(&net, donor_star, acceptor_star);
         if std::env::var_os("INCHI_TRACE_PROTON").is_some() {
@@ -1256,41 +1273,194 @@ fn hard_remove_hplus_np(context: &mut ProtonContext) -> (u32, Vec<(usize, usize,
         if !ride.route || (ride.tg.is_empty() && ride.cg.is_empty()) {
             break;
         }
-        // Apply: the H ride onto the t-group members, the charge ride
-        // off the charge-group members, and the pi alternation the
-        // route moved keeps its new orders.
-        for (atom, delta) in &ride.tg {
-            let updated = context.h[*atom] as i32 + delta;
-            context.h[*atom] = updated.max(0) as u32;
-        }
-        for (atom, delta) in &ride.cg {
-            context.charge[*atom] -= delta;
-        }
-        for (a, b, delta) in &ride.bonds {
-            let Some(entry) = context.bonds.iter_mut().find(|entry| {
-                let (from, to) = (entry.0, entry.1);
-                (from == *a && to == *b) || (from == *b && to == *a)
-            }) else {
-                continue;
-            };
-            // The mark rides on the SOURCE order: a triple demotes to
-            // "2 or 3" (the reference's ALTERN|TRIPLE — a bond type
-            // the salt role sets never match), anything else to
-            // ALT12NS "1 or 2".
-            let mark = if entry.2 == 6 { 7u8 } else { 9u8 };
-            entry.2 = (entry.2 + 2 * delta).max(2);
-            // The ride's pi alternation persists (the reference's
-            // BNS_EF_SAVE_ALL): the new orders leave the 5.1b pass
-            // with the proton shift, the downstream tautomer machinery
-            // reads them.
-            let order = (entry.2 / 2) as u32;
-            all_moved.push(((*a).min(*b), (*a).max(*b), order, mark));
-            context.cbv2[*a] += 2 * delta;
-            context.cbv2[*b] += 2 * delta;
-        }
+        apply_star_ride(context, &ride, &mut all_moved);
         rounds += 1;
     }
     (rounds, all_moved)
+}
+
+/// The skeleton's atom-atom bonds at the standard flow convention
+/// (single 0, double 1, triple 2), each carrying its forbidden mark.
+fn skeleton_flows(context: &ProtonContext) -> Vec<(usize, usize, i32, bool)> {
+    context
+        .bonds
+        .iter()
+        .enumerate()
+        .map(|(index, &(from, to, order2))| {
+            let flow = match order2 {
+                4 => 1,
+                6 => 2,
+                _ => 0,
+            };
+            (from, to, flow, context.bond_forbidden(index))
+        })
+        .collect()
+}
+
+/// The skeleton's per-atom st capacities (MAX_AT_FLOW).
+fn skeleton_caps(context: &ProtonContext) -> Vec<i32> {
+    (0..context.element.len())
+        .map(|atom| (context.cbv2[atom] / 2 - context.neighbors[atom].len() as i32).max(0))
+        .collect()
+}
+
+/// The (+) charge group (AA_HARD / PR_HARD_TYP_POS — the N class
+/// under MSK_NP): CreateCGroupInBnStruct's OPPOSITE_CHARGE_IN_CGROUP=0
+/// gate admits the members at charge 0 or +1.
+fn plus_group(context: &ProtonContext) -> Vec<(usize, bool)> {
+    (0..context.element.len())
+        .filter_map(|atom| {
+            let (typ, mask) = atom_charge_type(context, atom);
+            if typ & att::ATOM_N == 0 || mask & PR_HARD_MSK_NP == 0 {
+                return None;
+            }
+            match context.charge[atom] {
+                0 => Some((atom, false)),
+                1 => Some((atom, true)),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// The H-star: the PR_HARD / AA_HARD classes (one and the same) under
+/// the CreateTGroupInBnStruct gates — the neutral-valence break ends
+/// the membership scan, the per-member edge reads cap = neutral
+/// valence - bonds (raised for -NH2-) and flow = the capped hydrogen
+/// count.
+fn hard_h_star(context: &ProtonContext) -> Vec<(usize, i32, i32)> {
+    let mut h_star: Vec<(usize, i32, i32)> = Vec::new();
+    for atom in 0..context.element.len() {
+        let (typ, mask) = atom_charge_type(context, atom);
+        if typ & PR_HARD_TYP_H == 0 || mask & (PR_HARD_MSK_NP | PR_HARD_MSK_OS) == 0 {
+            continue;
+        }
+        let neutral_valence =
+            context.cbv2[atom] / 2 + context.h[atom] as i32 - context.charge[atom];
+        if !matches!(neutral_valence, 2 | 3) {
+            break;
+        }
+        let valence = context.neighbors[atom].len() as i32;
+        let mut cap = neutral_valence - valence;
+        if neutral_valence == 3 && valence > 1 {
+            cap += 1;
+        }
+        let flow = cap.min(context.h[atom] as i32);
+        h_star.push((atom, cap, flow));
+    }
+    h_star
+}
+
+/// Apply a star ride to the context: the H deltas land on the t-group
+/// members, the charge deltas on the charge-group members (a (+)
+/// group's flow 1 reads neutral, a (-) group's reads charged, so
+/// `charge -= delta` serves both), and the moved atom-atom bonds keep
+/// their new orders — the reference's BNS_EF_SAVE_ALL ride — with
+/// their mobility MARKS (ALT12NS on single/double-sourced moves,
+/// ALTERN|TRIPLE = 7 on triple-sourced ones) reported for the
+/// structure.
+fn apply_star_ride(
+    context: &mut ProtonContext,
+    ride: &crate::canonical::bns::StarRide,
+    all_moved: &mut Vec<(usize, usize, u32, u8)>,
+) {
+    for (atom, delta) in &ride.tg {
+        let updated = context.h[*atom] as i32 + delta;
+        context.h[*atom] = updated.max(0) as u32;
+    }
+    for (atom, delta) in &ride.cg {
+        context.charge[*atom] -= delta;
+    }
+    for (a, b, delta) in &ride.bonds {
+        let Some(entry) = context.bonds.iter_mut().find(|entry| {
+            let (from, to) = (entry.0, entry.1);
+            (from == *a && to == *b) || (from == *b && to == *a)
+        }) else {
+            continue;
+        };
+        // The mark rides on the SOURCE order: a triple demotes to
+        // "2 or 3" (the reference's ALTERN|TRIPLE — a bond type the
+        // salt role sets never match), anything else to ALT12NS "1 or
+        // 2".
+        let mark = if entry.2 == 6 { 7u8 } else { 9u8 };
+        entry.2 = (entry.2 + 2 * delta).max(2);
+        // The ride's pi alternation persists (the reference's
+        // BNS_EF_SAVE_ALL): the new orders leave the pass with the
+        // proton shift, the downstream tautomer machinery reads them.
+        let order = (entry.2 / 2) as u32;
+        all_moved.push(((*a).min(*b), (*a).max(*b), order, mark));
+        context.cbv2[*a] += 2 * delta;
+        context.cbv2[*b] += 2 * delta;
+    }
+}
+
+/// HardAddAcidicProtons (TECHMAN 5.2b, the negative side): while a
+/// REM_PROTON route runs from the other-anion (-) group to the acidic
+/// C=O (-) group over the all-H t-group, each success moves the
+/// anion's charge along the route's pi alternation: the charged
+/// member neutralizes, the acidic =O member takes the -1, and the
+/// hydrogens shuffle across the t-group (the reference's BNS_EF_SAVE_ALL
+/// keeps the moved orders). The driver's follow-up simple pass then
+/// protonates the =O(-) the route created — that is where the added
+/// proton lands. Returns (moves, bonds). Every pass re-reads the
+/// stars from the updated H/charge/bond state.
+fn hard_add_acidic_protons(
+    context: &mut ProtonContext,
+    quota: i64,
+) -> (u32, Vec<(usize, usize, u32, u8)>) {
+    let mut moved = 0;
+    let mut all_moved: Vec<(usize, usize, u32, u8)> = Vec::new();
+    while (moved as i64) < quota {
+        let plus = plus_group(context);
+        let h_star = hard_h_star(context);
+        // The two (-) groups: CreateCGroupInBnStruct admits the
+        // members at charge 0 or -1 — the acidic C=O / N-O classes
+        // on one star, everything else of the NP/OS classes on the
+        // other (AA_HARD_MSK_NEG strips the CO and NO bits).
+        let mut minus_co: Vec<(usize, bool)> = Vec::new();
+        let mut minus_other: Vec<(usize, bool)> = Vec::new();
+        for atom in 0..context.element.len() {
+            let (typ, mask) = atom_charge_type(context, atom);
+            let charged = match context.charge[atom] {
+                0 => false,
+                -1 => true,
+                _ => continue,
+            };
+            if typ & (att::ACIDIC_CO | att::NO) != 0 && mask & (atbit::CO | atbit::NO2) != 0 {
+                minus_co.push((atom, charged));
+            }
+            if typ & PR_HARD_TYP_H != 0
+                && mask & ((PR_HARD_MSK_NP | PR_HARD_MSK_OS) & !(atbit::CO | atbit::NO2)) != 0
+            {
+                minus_other.push((atom, charged));
+            }
+        }
+        if minus_co.is_empty() || minus_other.is_empty() {
+            break;
+        }
+        let (net, stars) = crate::canonical::bns::build_haa(&crate::canonical::bns::HaaSpec {
+            bonds: skeleton_flows(context),
+            max_flow: skeleton_caps(context),
+            plus,
+            minus_co,
+            minus_other,
+            h_star,
+            acidic: acidic_atoms(context),
+        });
+        let ride = crate::canonical::bns::star_ride(&net, stars.minus_other, stars.minus_co);
+        if std::env::var_os("INCHI_TRACE_PROTON").is_some() {
+            eprintln!(
+                "HAA round={moved} route={} tg={:?} cg={:?} bonds={:?}",
+                ride.route, ride.tg, ride.cg, ride.bonds
+            );
+        }
+        if !ride.route || (ride.tg.is_empty() && ride.cg.is_empty()) {
+            break;
+        }
+        apply_star_ride(context, &ride, &mut all_moved);
+        moved += 1;
+    }
+    (moved, all_moved)
 }
 
 /// The hard-removal star memberships (HardRemoveAcidicProtons'
@@ -1373,18 +1543,21 @@ pub(crate) fn hard_removal_stars(context: &ProtonContext) -> (Vec<bool>, Vec<boo
 /// =O/N-O oxygens, both as the reference builds them for the hard
 /// removal (AR_HARD classes, neutral-valence gate, member-edge
 /// capacity raises). The donor proton must ride the skeleton from its
-/// star onto the acidic star for the removal to be viable.
+/// star onto the acidic star for the removal to be viable. The named
+/// holder/acceptor only select the two stars; the search's own result
+/// (the moved bonds, the donor-star and acid-star member deltas) says
+/// which member's hydrogen left and which acid received it.
 pub(crate) fn rem_proton_route(
     context: &ProtonContext,
     donors: &[bool],
     acids: &[bool],
     holder: usize,
     acceptor: usize,
-) -> (bool, Vec<(usize, usize, i32)>) {
+) -> crate::canonical::bns::AcidRoute {
     let n = context.element.len();
     let mut bond_adjacency: Vec<Vec<(usize, i32, bool)>> = vec![Vec::new(); n];
     let mut single_like: Vec<Vec<bool>> = vec![Vec::new(); n];
-    for &(from, to, order2) in &context.bonds {
+    for (index, &(from, to, order2)) in context.bonds.iter().enumerate() {
         // The tautomer build's flow convention: order minus one
         // (single 0, double 1, triple 2; aromatic reads single).
         let flow = match order2 {
@@ -1392,8 +1565,9 @@ pub(crate) fn rem_proton_route(
             6 => 2,
             _ => 0,
         };
-        bond_adjacency[from].push((to, flow, false));
-        bond_adjacency[to].push((from, flow, false));
+        let forbidden = context.bond_forbidden(index);
+        bond_adjacency[from].push((to, flow, forbidden));
+        bond_adjacency[to].push((from, flow, forbidden));
         single_like[from].push(true);
         single_like[to].push(true);
     }
@@ -1448,33 +1622,40 @@ fn hard_remove_acidic_protons(
     let mut all_moved: Vec<(usize, usize, u32, u8)> = Vec::new();
     while (moved as i64) < quota {
         let (donors, acids) = hard_removal_stars(context);
-        let acid_sites: Vec<usize> = (0..acids.len()).filter(|&atom| acids[atom]).collect();
-        let mut found = None;
-        'pair: for holder in 0..context.h.len() {
-            if !donors[holder] || context.h[holder] == 0 {
-                continue;
-            }
-            for &acceptor in &acid_sites {
-                let (route, delta) = rem_proton_route(context, &donors, &acids, holder, acceptor);
-                if route {
-                    found = Some((holder, acceptor, delta));
-                    break 'pair;
-                }
-            }
+        // The two stars: any hydrogen-carrying donor names the one,
+        // any acid names the other — one search between them is the
+        // reference's single bExistsAltPath per pass.
+        let Some(holder) = (0..context.h.len()).find(|&atom| donors[atom] && context.h[atom] > 0)
+        else {
+            break;
+        };
+        let Some(acceptor) = (0..acids.len()).find(|&atom| acids[atom]) else {
+            break;
+        };
+        let route = rem_proton_route(context, &donors, &acids, holder, acceptor);
+        if !route.route {
+            break;
         }
-        let Some((holder, acceptor, route_bonds)) = found else {
+        // The path's own verdicts: the donor member whose star edge
+        // lost a unit sheds its hydrogen; the acid member whose edge
+        // gained one receives the proton (and, stripped, the -1).
+        let Some(&(leaving, _)) = route.donors.iter().find(|&&(_, delta)| delta < 0) else {
+            break;
+        };
+        let Some(&(landing, _)) = route.acids.iter().find(|&&(_, delta)| delta > 0) else {
             break;
         };
         if std::env::var_os("INCHI_TRACE_PROTON").is_some() {
             eprintln!(
-                "HARD-REM holder={holder} acceptor={acceptor} moved={moved} bonds={route_bonds:?}"
+                "HARD-REM leaving={leaving} landing={landing} moved={moved} bonds={:?}",
+                route.bonds
             );
         }
-        context.h[holder] -= 1;
-        context.charge[acceptor] -= 1;
+        context.h[leaving] -= 1;
+        context.charge[landing] -= 1;
         // The π alternation rides with the proton: shift the orders of
         // every atom-atom bond the search moved.
-        for (a, b, delta) in route_bonds {
+        for (a, b, delta) in route.bonds {
             let Some(entry) = context.bonds.iter_mut().find(|entry| {
                 let (from, to) = (entry.0, entry.1);
                 (from == a && to == b) || (from == b && to == a)
