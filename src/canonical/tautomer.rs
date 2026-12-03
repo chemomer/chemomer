@@ -496,17 +496,57 @@ fn fix_special_bonds(
                 }
             }
             if excess == 2 {
-                // S(IV): the sulfoxide/sulfonamide patterns.
-                if num_double == 1
-                    && num_double_terminal_o == 1
-                    && num_oh + num_om == 1
-                    && num_other == 1
+                // S(IV): the sulfoxide/sulfonamide patterns. The
+                // reference's own counting (ichi_bns.c S(IV)): a
+                // double bond counts whatever the neighbor; a single
+                // bond to a TERMINAL O-group neighbor of bond valence
+                // 1 splits into the neutral hydroxyl (OH) and the
+                // charged oxygen (OM); every other neighbor — the
+                // non-terminal singles included — is "other". The
+                // shared classification above feeds the S(VI) branch's
+                // non-terminal-single reading, so the S(IV) counters
+                // are recomputed here (chemomer#155: a single-bonded
+                // N read as OM and the sulfonyl's =O never forbade —
+                // the sulfonyl chain then joined the mobile group).
+                let mut num_double14 = 0u32;
+                let mut num_double_o14 = 0u32;
+                let mut num_oh14 = 0u32;
+                let mut num_om14 = 0u32;
+                let mut num_other14 = 0u32;
+                let mut other_pos14 = None;
+                for (position, &(neigh, kind)) in neighbors[center].iter().enumerate() {
+                    let neigh_element = structure.atoms[neigh].element.as_str();
+                    let o_group = ion_el_group(neigh_element) == Some(b'O');
+                    if kind == 2 {
+                        num_double14 += 1;
+                        if o_group {
+                            num_double_o14 += 1;
+                        }
+                    } else if kind == 1
+                        && neighbors[neigh].len() == 1
+                        && bond_sum2[neigh] / 2 == 1
+                        && o_group
+                    {
+                        if structure.atoms[neigh].charge == 0 {
+                            num_oh14 += 1;
+                        } else {
+                            num_om14 += 1;
+                        }
+                    } else {
+                        num_other14 += 1;
+                        other_pos14 = Some(position);
+                    }
+                }
+                if num_double14 == 1
+                    && num_double_o14 == 1
+                    && num_oh14 + num_om14 == 1
+                    && num_other14 == 1
                 {
-                    if let Some(position) = other_pos {
+                    if let Some(position) = other_pos14 {
                         let (other, _) = neighbors[center][position];
                         mark(center, other);
                     }
-                } else if num_double == 1 && num_oh == 0 && num_om == 0 {
+                } else if num_double14 == 1 && num_oh14 == 0 && num_om14 == 0 {
                     let position = double_pos.expect("counted");
                     let (n2, _) = neighbors[center][position];
                     let n2_element = structure.atoms[n2].element.as_str();
@@ -2730,6 +2770,14 @@ fn register_partition(
     for &atom in &partitioned.ends {
         let bond = context.bond_index[&(centerpoint.min(atom), centerpoint.max(atom))];
         changed |= state.marks.insert(bond);
+    }
+    if std::env::var_os("INCHI_TRACE_BNS").is_some() {
+        let ends: Vec<String> = partitioned
+            .ends
+            .iter()
+            .map(|&atom| format!("{}(g{:?})", atom + 1, state.group_of[atom]))
+            .collect();
+        eprintln!("REGISTER cp={} ends=[{}]", centerpoint + 1, ends.join(", "));
     }
     changed
 }
