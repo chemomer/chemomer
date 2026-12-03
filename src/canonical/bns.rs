@@ -49,6 +49,13 @@ struct Vertex {
     /// edge to its host.
     adj: Vec<u32>,
     kind: Kind,
+    /// The reference's type_TACN mark: an acidic atom (KNOWN_ACIDIC
+    /// type) that joined a (-) charge group — H(+) may freely leave or
+    /// arrive on it; the H <-> (-) guards skip it.
+    acidic: bool,
+    /// The reference's BNS_VERT_TYPE_C_NEGATIVE: a (-) charge group
+    /// star (the (+) group is a C_GROUP without the negative bit).
+    negative: bool,
 }
 
 /// The inputs one [`Network`] build needs: everything is expressed in
@@ -87,6 +94,10 @@ pub(crate) struct Roles {
 pub(crate) struct Network {
     verts: Vec<Vertex>,
     edges: Vec<Edge>,
+    /// The reference's pBNS->type_TACN set: the search runs under the
+    /// H <-> (-) guards (bIgnoreVertexNonTACN_atom/_group) — the three
+    /// hard proton passes set it, every other search leaves it clear.
+    tacn: bool,
 }
 
 impl Network {
@@ -102,6 +113,8 @@ impl Network {
                 st_path: false,
                 adj: Vec::new(),
                 kind: Kind::Atom,
+                acidic: false,
+                negative: false,
             })
             .collect();
         let mut edges: Vec<Edge> = Vec::new();
@@ -144,6 +157,8 @@ impl Network {
                 st_path: false,
                 adj: Vec::new(),
                 kind: Kind::CGroup,
+                acidic: false,
+                negative: false,
             });
         }
         let c_group_vertex = |gid: usize| n + c_groups.iter().position(|&g| g == gid).unwrap();
@@ -196,6 +211,8 @@ impl Network {
                 st_path: false,
                 adj: Vec::new(),
                 kind: Kind::TGroup,
+                acidic: false,
+                negative: false,
             });
         }
         let group_vertex =
@@ -236,7 +253,11 @@ impl Network {
                 verts[endpoint].st_flow += 1;
             }
         }
-        Network { verts, edges }
+        Network {
+            verts,
+            edges,
+            tacn: false,
+        }
     }
 
     /// The edge between two adjacent atoms, from the atom's adjacency.
@@ -690,6 +711,14 @@ fn balanced_network_search(net: &mut Network) -> i32 {
                 }
                 continue;
             }
+            // Special treatment to prevent H<->(-) replacement on
+            // non-acidic atoms (the reference's type_TACN guards).
+            if net.tacn
+                && (ignore_vertex_non_tacn_atom(net, u, v)
+                    || ignore_vertex_non_tacn_group(net, u, v, &sw_v1))
+            {
+                continue;
+            }
             let b_v = find_base(&mut base, v);
             if b_v == NO_VERTEX {
                 qsize += 1;
@@ -705,7 +734,8 @@ fn balanced_network_search(net: &mut Network) -> i32 {
                 let t_reachable = s_reachable(&tree, prim(v))
                     && !(pu_edge == prim(v)
                         && second_vertex(net, &sw_v1, &sw_ie, prim(u)) == prim(u))
-                    && b_u != b_v;
+                    && b_u != b_v
+                    && !(net.tacn && ignore_vertex_non_tacn_group(net, prim(v), u, &sw_v1));
                 if t_reachable {
                     let Some(w) = make_blossom(
                         net, &mut scanq, &mut qsize, &mut pu, &mut pv, &mut sw_v1, &mut sw_ie,
@@ -731,6 +761,80 @@ fn balanced_network_search(net: &mut Network) -> i32 {
         }
     }
     0
+}
+
+/// The real vertex behind a search-space id; the s/t vertices have none.
+fn real_vertex(v: i32) -> Option<usize> {
+    (v >= 2).then(|| ((v - 2) / 2) as usize)
+}
+
+fn is_t_group(net: &Network, v: i32) -> bool {
+    real_vertex(v).is_some_and(|r| net.verts[r].kind == Kind::TGroup)
+}
+
+fn is_negative_group(net: &Network, v: i32) -> bool {
+    real_vertex(v).is_some_and(|r| net.verts[r].kind == Kind::CGroup && net.verts[r].negative)
+}
+
+fn is_acidic(net: &Network, v: i32) -> bool {
+    real_vertex(v).is_some_and(|r| net.verts[r].acidic)
+}
+
+/// bIgnoreVertexNonTACN_atom (ichi_bns.c, the FIX_TACN_POSSIBLE_BUG=0
+/// variant): a star stepping onto a NON-acidic atom is refused when
+/// the atom's only other flow-capable edge leads to a star of the
+/// other kind — the H <-> (-) exchange on a non-acidic atom that no
+/// bond tautomerism carries ("Prevent free exchange H <-> (-)").
+/// Acidic atoms (an O/S/Se/Te of one chemical bond) are exempt: H(+)
+/// may freely leave or arrive on them.
+fn ignore_vertex_non_tacn_atom(net: &Network, u: i32, v: i32) -> bool {
+    if u < 2 || v < 2 || is_acidic(net, v) {
+        return false;
+    }
+    let u_is_t = is_t_group(net, u);
+    if !u_is_t && !is_negative_group(net, u) {
+        return false;
+    }
+    let (mut num_allowed, mut num_found_groups) = (0, 0);
+    for i in 0..net.degree(v) {
+        let Some((w, ivw)) = net.neighbor(v, i) else {
+            continue;
+        };
+        if w < 2 {
+            continue;
+        }
+        if w != u && net.rescap(v, w, ivw) > 0 {
+            num_allowed += 1;
+            let other_kind = if u_is_t {
+                is_negative_group(net, w)
+            } else {
+                is_t_group(net, w)
+            };
+            if other_kind {
+                num_found_groups += 1;
+            }
+        }
+    }
+    num_found_groups > 0 && num_allowed == 1
+}
+
+/// bIgnoreVertexNonTACN_group: an atom's step onto a star is refused
+/// when the atom is non-acidic and the path's previous vertex is a
+/// star of the other kind — the second half of the H <-> (-) guard,
+/// catching the bridge the atom-side precheck let through.
+fn ignore_vertex_non_tacn_group(net: &Network, v: i32, w: i32, sw_v1: &[i32]) -> bool {
+    if v < 2 || w < 2 || is_acidic(net, v) {
+        return false;
+    }
+    let prev = sw_v1[v as usize];
+    if prev < 2 {
+        return false;
+    }
+    let prev_t = is_t_group(net, prev);
+    let w_t = is_t_group(net, w);
+    (prev_t || is_negative_group(net, prev))
+        && (w_t || is_negative_group(net, w))
+        && i32::from(prev_t) + i32::from(w_t) == 1
 }
 
 /// bSetFlowToCheckOneBond: pin the edge at `flow` by absorbing the
@@ -945,6 +1049,8 @@ fn add_new_vertex_cap(net: &mut Network, host: usize, cap: i32, ndots: &mut i32)
         st_path: false,
         adj: Vec::new(),
         kind: Kind::Temp,
+        acidic: false,
+        negative: false,
     });
     let index = net.edges.len() as u32;
     net.edges.push(Edge {
@@ -1124,6 +1230,17 @@ fn exists(net: &mut Network, roles: &Roles, double_side: usize, single_side: usi
     2 * sum >= ndots
 }
 
+/// The REM_PROTON acid route's result: the moved atom-atom bonds and
+/// the donor-star / acid-star member edges whose flow changed,
+/// (atom, delta).
+#[derive(Debug, Default)]
+pub(crate) struct AcidRoute {
+    pub route: bool,
+    pub bonds: Vec<(usize, usize, i32)>,
+    pub donors: Vec<(usize, i32)>,
+    pub acids: Vec<(usize, i32)>,
+}
+
 /// bExistsAltPath under ALT_PATH_MODE_REM_PROTON as the instrumented
 /// oracle runs it on the acid-removal side (HardRemoveAcidicProtons):
 /// BOTH endpoints are the virtual t-group stars, not atoms — the
@@ -1138,28 +1255,27 @@ fn exists(net: &mut Network, roles: &Roles, double_side: usize, single_side: usi
 /// bonds whose flow changed, signed by the π delta the reference's
 /// BNS_EF_SAVE_ALL|BNS_EF_ALTR_NS ride keeps (positive = the bond
 /// gained a π unit, negative = lost one). Star-member edges are
-/// dropped — only real bonds shift orders.
-pub(crate) fn rem_proton_route_moved(
-    net: &Network,
-    donor: usize,
-    acceptor: usize,
-) -> (bool, Vec<(usize, usize, i32)>) {
+/// dropped from the bond list — only real bonds shift orders — and
+/// reported separately. The path decides which member's hydrogen
+/// leaves and which acid receives it; the caller reads the two from
+/// these deltas, never from the pair it named.
+pub(crate) fn rem_proton_route_moved(net: &Network, donor: usize, acceptor: usize) -> AcidRoute {
     let donor_star = group_vertex_of(net, donor, Kind::TGroup);
     let acid_star = group_vertex_of(net, acceptor, Kind::TGroup);
     let (Some(donor_star), Some(acid_star)) = (donor_star, acid_star) else {
-        return (false, Vec::new());
+        return AcidRoute::default();
     };
     if donor_star == acid_star {
-        return (false, Vec::new());
+        return AcidRoute::default();
     }
     // The reference's prechecks: the dot side must carry flow, and a
     // group vertex whose edges all read doubled flow is refused
     // (so far a group edge moves at most one unit per member).
     if net.verts[donor_star].st_flow == 0 {
-        return (false, Vec::new());
+        return AcidRoute::default();
     }
     if net.verts[acid_star].st_flow == 2 * net.verts[acid_star].adj.len() as i32 {
-        return (false, Vec::new());
+        return AcidRoute::default();
     }
     let before: Vec<i32> = net.edges.iter().map(|edge| edge.flow).collect();
     let mut work = net.clone();
@@ -1167,7 +1283,7 @@ pub(crate) fn rem_proton_route_moved(
     add_new_vertex_cap(&mut work, donor_star, 1, &mut ndots);
     add_st_cap(&mut work, acid_star, donor_star, &mut ndots);
     if ndots < 0 || ndots % 2 != 0 {
-        return (false, Vec::new());
+        return AcidRoute::default();
     }
     let mut sum = 0;
     let ok = loop {
@@ -1177,7 +1293,7 @@ pub(crate) fn rem_proton_route_moved(
         }
         sum += delta;
     };
-    let moved: Vec<(usize, usize, i32)> = (0..net.edges.len())
+    let bonds: Vec<(usize, usize, i32)> = (0..net.edges.len())
         .filter(|&index| work.edges[index].flow != before[index])
         .filter_map(|index| {
             let edge = &net.edges[index];
@@ -1188,12 +1304,30 @@ pub(crate) fn rem_proton_route_moved(
                 .then(|| (a.min(b), a.max(b), work.edges[index].flow - before[index]))
         })
         .collect();
+    let member_deltas = |star: usize| -> Vec<(usize, i32)> {
+        net.verts[star]
+            .adj
+            .iter()
+            .filter_map(|&index| {
+                let other = net.other(index as usize, star);
+                let delta = work.edges[index as usize].flow - before[index as usize];
+                (net.verts[other].kind == Kind::Atom && delta != 0).then_some((other, delta))
+            })
+            .collect()
+    };
+    let donors = member_deltas(donor_star);
+    let acids = member_deltas(acid_star);
     if std::env::var_os("INCHI_TRACE_PROTON").is_some() {
         eprintln!(
-            "REM_PROTON donor={donor} acceptor={acceptor} dots={ndots} sum={sum} -> {ok} moved={moved:?}"
+            "REM_PROTON donor={donor} acceptor={acceptor} dots={ndots} sum={sum} -> {ok} moved={bonds:?} donors={donors:?} acids={acids:?}"
         );
     }
-    (ok, moved)
+    AcidRoute {
+        route: ok,
+        bonds,
+        donors,
+        acids,
+    }
 }
 
 /// The ride result over the two virtual stars: the H deltas on the
@@ -1215,7 +1349,7 @@ pub(crate) struct StarRide {
 pub(crate) struct HnpSpec {
     /// Atom-atom bonds in input order: (a, b, flow) with the flow the
     /// bond order reads (single 0, double 1, triple 2).
-    pub bonds: Vec<(usize, usize, i32)>,
+    pub bonds: Vec<(usize, usize, i32, bool)>,
     /// Per atom: MAX_AT_FLOW — the st capacity.
     pub max_flow: Vec<i32>,
     /// The (+) group members: (atom, carries-the-plus).
@@ -1224,28 +1358,34 @@ pub(crate) struct HnpSpec {
     pub minus: Vec<(usize, bool)>,
     /// The H-group members: (atom, edge cap, edge flow).
     pub h_star: Vec<(usize, i32, i32)>,
+    /// Per atom: a KNOWN_ACIDIC atom type (the type_TACN mark the
+    /// (-) group's creation leaves on its members).
+    pub acidic: Vec<bool>,
 }
 
-/// AllocateAndInitBnStruct + CreateCGroupInBnStruct(+) +
-/// CreateCGroupInBnStruct(-) + CreateTGroupInBnStruct, in that order,
-/// each with its member-edge bookkeeping and the zero-capacity bond
-/// raises the reference runs at creation time. Returns the network
-/// and the (t-group star, plus star) vertex pair.
-pub(crate) fn build_hnp(spec: &HnpSpec) -> (Network, usize, usize) {
-    let n = spec.max_flow.len();
+/// AllocateAndInitBnStruct: the atom vertices with their st capacities
+/// and the bond edges in input order, each edge carrying the bond's
+/// forbidden mark.
+fn build_skeleton(
+    bonds: &[(usize, usize, i32, bool)],
+    max_flow: &[i32],
+) -> (Vec<Vertex>, Vec<Edge>) {
+    let n = max_flow.len();
     let mut verts: Vec<Vertex> = (0..n)
         .map(|i| Vertex {
-            st_cap: spec.max_flow[i],
+            st_cap: max_flow[i],
             st_flow: 0,
             st_path: false,
             adj: Vec::new(),
             kind: Kind::Atom,
+            acidic: false,
+            negative: false,
         })
         .collect();
     let mut edges: Vec<Edge> = Vec::new();
     let mut made: std::collections::HashMap<(usize, usize), u32> = std::collections::HashMap::new();
     for i in 0..n {
-        for &(a, b, flow) in &spec.bonds {
+        for &(a, b, flow, forbidden) in bonds {
             if a != i && b != i {
                 continue;
             }
@@ -1253,9 +1393,7 @@ pub(crate) fn build_hnp(spec: &HnpSpec) -> (Network, usize, usize) {
             if made.contains_key(&(i.min(neigh), i.max(neigh))) {
                 continue;
             }
-            let cap = spec.max_flow[i]
-                .min(spec.max_flow[neigh])
-                .min(MAX_BOND_EDGE_CAP);
+            let cap = max_flow[i].min(max_flow[neigh]).min(MAX_BOND_EDGE_CAP);
             let index = edges.len() as u32;
             edges.push(Edge {
                 a: i as u32,
@@ -1263,7 +1401,7 @@ pub(crate) fn build_hnp(spec: &HnpSpec) -> (Network, usize, usize) {
                 cap,
                 flow,
                 path: false,
-                forbidden: false,
+                forbidden,
             });
             made.insert((i.min(neigh), i.max(neigh)), index);
             verts[i].st_flow += flow;
@@ -1272,74 +1410,213 @@ pub(crate) fn build_hnp(spec: &HnpSpec) -> (Network, usize, usize) {
             verts[neigh].adj.push(index);
         }
     }
-    // The two charge-group stars, then the H-group star (the
-    // reference's creation order fixes the vertex ids).
-    for kind in [Kind::CGroup, Kind::CGroup, Kind::TGroup] {
-        verts.push(Vertex {
-            st_cap: 0,
-            st_flow: 0,
-            st_path: false,
-            adj: Vec::new(),
-            kind,
-        });
-    }
-    let plus_star = n;
-    let minus_star = n + 1;
-    let tg_star = n + 2;
-    // CreateCGroupInBnStruct: member edges cap 1; the edge flows 1
-    // unless the member carries the star's own charge — a (+) star's
-    // charged member flows 0, a (-) star's charged member flows 1 —
-    // and the st books count the flow on both ends, then the member's
-    // zero-capacity bonds raise.
-    let connect_c_group =
-        |verts: &mut Vec<Vertex>, edges: &mut Vec<Edge>, star: usize, members: &[(usize, bool)]| {
-            for &(atom, charged) in members {
-                let index = edges.len() as u32;
-                let flow = i32::from(!charged);
-                edges.push(Edge {
-                    a: atom as u32,
-                    b: star as u32,
-                    cap: 1,
-                    flow,
-                    path: false,
-                    forbidden: false,
-                });
-                verts[atom].adj.push(index);
-                verts[star].adj.push(index);
-                if flow > 0 {
-                    verts[star].st_cap += 1;
-                    verts[star].st_flow += 1;
-                    verts[atom].st_cap += 1;
-                    verts[atom].st_flow += 1;
-                }
-                raise_zero_cap_bonds(verts, edges, atom);
-            }
-        };
-    connect_c_group(&mut verts, &mut edges, plus_star, &spec.plus);
-    connect_c_group(&mut verts, &mut edges, minus_star, &spec.minus);
-    // CreateTGroupInBnStruct: member edges carry the per-member
-    // capacity and the capped hydrogen flow.
-    for &(atom, cap, flow) in &spec.h_star {
+    (verts, edges)
+}
+
+/// A fresh star vertex after the atoms; a (-) charge group star
+/// carries the negative bit.
+fn push_star(verts: &mut Vec<Vertex>, kind: Kind, negative: bool) -> usize {
+    let id = verts.len();
+    verts.push(Vertex {
+        st_cap: 0,
+        st_flow: 0,
+        st_path: false,
+        adj: Vec::new(),
+        kind,
+        acidic: false,
+        negative,
+    });
+    id
+}
+
+/// CreateCGroupInBnStruct's member edges: (atom, carries the group's
+/// own charge) resolved to the flow the reference sets (ichi_bns.c
+/// 3816) — a (+) group's NEUTRAL member flows 1, a (-) group's
+/// CHARGED member flows 1; the other members flow 0.
+fn c_group_flows(members: &[(usize, bool)], negative: bool) -> Vec<(usize, i32)> {
+    members
+        .iter()
+        .map(|&(atom, charged)| (atom, i32::from(charged == negative)))
+        .collect()
+}
+
+/// CreateCGroupInBnStruct: member edges cap 1 with the caller's
+/// flows, the st books count the flow on both ends, then the member's
+/// zero-capacity bonds raise.
+fn connect_c_group(
+    verts: &mut [Vertex],
+    edges: &mut Vec<Edge>,
+    star: usize,
+    members: &[(usize, i32)],
+) {
+    for &(atom, flow) in members {
         let index = edges.len() as u32;
         edges.push(Edge {
             a: atom as u32,
-            b: tg_star as u32,
+            b: star as u32,
+            cap: 1,
+            flow,
+            path: false,
+            forbidden: false,
+        });
+        verts[atom].adj.push(index);
+        verts[star].adj.push(index);
+        if flow > 0 {
+            verts[star].st_cap += 1;
+            verts[star].st_flow += 1;
+            verts[atom].st_cap += 1;
+            verts[atom].st_flow += 1;
+        }
+        raise_zero_cap_bonds(verts, edges, atom);
+    }
+}
+
+/// CreateTGroupInBnStruct: member edges carry the per-member capacity
+/// and the capped hydrogen flow, then the bond raise.
+fn connect_t_group(
+    verts: &mut [Vertex],
+    edges: &mut Vec<Edge>,
+    star: usize,
+    members: &[(usize, i32, i32)],
+) {
+    for &(atom, cap, flow) in members {
+        let index = edges.len() as u32;
+        edges.push(Edge {
+            a: atom as u32,
+            b: star as u32,
             cap,
             flow,
             path: false,
             forbidden: false,
         });
         verts[atom].adj.push(index);
-        verts[tg_star].adj.push(index);
-        verts[tg_star].st_cap += flow;
-        verts[tg_star].st_flow += flow;
+        verts[star].adj.push(index);
+        verts[star].st_cap += flow;
+        verts[star].st_flow += flow;
         verts[atom].st_cap += flow;
         verts[atom].st_flow += flow;
     }
-    for &(atom, _, _) in &spec.h_star {
-        raise_zero_cap_bonds(&mut verts, &mut edges, atom);
+    for &(atom, _, _) in members {
+        raise_zero_cap_bonds(verts, edges, atom);
     }
-    (Network { verts, edges }, tg_star, plus_star)
+}
+
+/// AllocateAndInitBnStruct + CreateCGroupInBStruct(+) +
+/// CreateCGroupInBnStruct(-) + CreateTGroupInBnStruct, in that order,
+/// each with its member-edge bookkeeping and the zero-capacity bond
+/// raises the reference runs at creation time. Returns the network
+/// and the (t-group star, plus star) vertex pair.
+pub(crate) fn build_hnp(spec: &HnpSpec) -> (Network, usize, usize) {
+    let (mut verts, mut edges) = build_skeleton(&spec.bonds, &spec.max_flow);
+    // The two charge-group stars, then the H-group star (the
+    // reference's creation order fixes the vertex ids).
+    let plus_star = push_star(&mut verts, Kind::CGroup, false);
+    let minus_star = push_star(&mut verts, Kind::CGroup, true);
+    let tg_star = push_star(&mut verts, Kind::TGroup, false);
+    connect_c_group(&mut verts, &mut edges, plus_star, &spec.plus_flows());
+    connect_c_group(&mut verts, &mut edges, minus_star, &spec.minus_flows());
+    connect_t_group(&mut verts, &mut edges, tg_star, &spec.h_star);
+    mark_acidic(&mut verts, &spec.minus, &spec.acidic);
+    (
+        Network {
+            verts,
+            edges,
+            tacn: true,
+        },
+        tg_star,
+        plus_star,
+    )
+}
+
+/// CreateCGroupInBnStruct's type_TACN mark (ichi_bns.c 3773): a member
+/// of a (-) group whose atom type is a KNOWN_ACIDIC one reads acidic.
+fn mark_acidic(verts: &mut [Vertex], members: &[(usize, bool)], acidic: &[bool]) {
+    for &(atom, _) in members {
+        if acidic[atom] {
+            verts[atom].acidic = true;
+        }
+    }
+}
+
+impl HnpSpec {
+    /// The (+) group's member flows: the neutral members carry 1.
+    fn plus_flows(&self) -> Vec<(usize, i32)> {
+        c_group_flows(&self.plus, false)
+    }
+    /// The (-) group's member flows: the charged members carry 1.
+    fn minus_flows(&self) -> Vec<(usize, i32)> {
+        c_group_flows(&self.minus, true)
+    }
+}
+
+/// The HardAddAcidicProtons network inputs (TECHMAN 5.2b, the
+/// negative side): the skeleton plus FOUR stars in the reference's
+/// creation order — the (+) charge group, the acidic C=O (-) group,
+/// the other-anion (-) group, and the all-H t-group (AA_HARD classes).
+pub(crate) struct HaaSpec {
+    pub bonds: Vec<(usize, usize, i32, bool)>,
+    pub max_flow: Vec<i32>,
+    /// The (+) group members: (atom, carries-the-plus).
+    pub plus: Vec<(usize, bool)>,
+    /// The acidic =O (-) group members: (atom, carries-the-minus).
+    pub minus_co: Vec<(usize, bool)>,
+    /// The other-anion (-) group members: (atom, carries-the-minus).
+    pub minus_other: Vec<(usize, bool)>,
+    /// The H-group members: (atom, edge cap, edge flow).
+    pub h_star: Vec<(usize, i32, i32)>,
+    /// Per atom: a KNOWN_ACIDIC atom type (the type_TACN mark the
+    /// (-) group's creation leaves on its members).
+    pub acidic: Vec<bool>,
+}
+
+/// The two HardAddAcidicProtons anion-star vertex ids the ride runs
+/// between (the (+) and H stars are the route's plumbing).
+pub(crate) struct HaaStars {
+    pub minus_co: usize,
+    pub minus_other: usize,
+}
+
+/// CreateCGroupInBnStruct(+) + CreateCGroupInBnStruct(-CO) +
+/// CreateCGroupInBnStruct(-other) + CreateTGroupInBnStruct, in that
+/// order, over the same skeleton `build_hnp` lays.
+pub(crate) fn build_haa(spec: &HaaSpec) -> (Network, HaaStars) {
+    let (mut verts, mut edges) = build_skeleton(&spec.bonds, &spec.max_flow);
+    let plus = push_star(&mut verts, Kind::CGroup, false);
+    let minus_co = push_star(&mut verts, Kind::CGroup, true);
+    let minus_other = push_star(&mut verts, Kind::CGroup, true);
+    let tg = push_star(&mut verts, Kind::TGroup, false);
+    connect_c_group(
+        &mut verts,
+        &mut edges,
+        plus,
+        &c_group_flows(&spec.plus, false),
+    );
+    connect_c_group(
+        &mut verts,
+        &mut edges,
+        minus_co,
+        &c_group_flows(&spec.minus_co, true),
+    );
+    connect_c_group(
+        &mut verts,
+        &mut edges,
+        minus_other,
+        &c_group_flows(&spec.minus_other, true),
+    );
+    connect_t_group(&mut verts, &mut edges, tg, &spec.h_star);
+    mark_acidic(&mut verts, &spec.minus_co, &spec.acidic);
+    mark_acidic(&mut verts, &spec.minus_other, &spec.acidic);
+    (
+        Network {
+            verts,
+            edges,
+            tacn: true,
+        },
+        HaaStars {
+            minus_co,
+            minus_other,
+        },
+    )
 }
 
 /// The FIX_CPOINT_BOND_CAP / CreateTGroupInBnStruct bond raise: a
@@ -1891,7 +2168,7 @@ mod tests {
             &[Some(0), None, Some(1), None, None],
             &[true, false, false, false, false],
         );
-        assert!(rem_proton_route_moved(&net, 0, 2).0);
+        assert!(rem_proton_route_moved(&net, 0, 2).route);
     }
 
     #[test]
@@ -1905,7 +2182,7 @@ mod tests {
             &[Some(0), None, None, None, None],
             &[true, false, false, false, false],
         );
-        assert!(!rem_proton_route_moved(&net, 0, 2).0);
+        assert!(!rem_proton_route_moved(&net, 0, 2).route);
     }
 
     #[test]
@@ -1919,6 +2196,6 @@ mod tests {
             &[Some(0), None, Some(1), None, None],
             &[false, false, false, false, false],
         );
-        assert!(!rem_proton_route_moved(&net, 0, 2).0);
+        assert!(!rem_proton_route_moved(&net, 0, 2).route);
     }
 }

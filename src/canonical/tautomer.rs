@@ -694,33 +694,56 @@ struct Context<'a> {
     ride_marks: Vec<u8>,
 }
 
+/// The skeleton tables the forbidden-set builders read.
+struct SkeletonTables {
+    /// Per atom, the (neighbour, bond kind) list.
+    neighbors: Vec<Vec<(usize, u32)>>,
+    /// The bond index by endpoint pair.
+    bond_index: HashMap<(usize, usize), usize>,
+    /// The INPUT kekule order sums (doubled) that carry the valence
+    /// arithmetic.
+    bond_sum2: Vec<i32>,
+}
+
+fn skeleton_tables(structure: &Structure) -> SkeletonTables {
+    let n = structure.atoms.len();
+    let mut neighbors = vec![Vec::new(); n];
+    let mut bond_index = HashMap::new();
+    let mut bond_sum2 = vec![0i32; n];
+    for (index, &(from, to, kind)) in structure.bonds.iter().enumerate() {
+        let order2 = match kind {
+            2 => 4,
+            3 => 6,
+            4 => 3,
+            _ => 2,
+        };
+        neighbors[from].push((to, kind));
+        neighbors[to].push((from, kind));
+        bond_index.insert((from.min(to), from.max(to)), index);
+        bond_sum2[from] += order2;
+        bond_sum2[to] += order2;
+    }
+    SkeletonTables {
+        neighbors,
+        bond_index,
+        bond_sum2,
+    }
+}
+
 impl<'a> Context<'a> {
     fn new(structure: &'a Structure, hydrogens: &'a [u32]) -> Self {
-        let n = structure.atoms.len();
         let aromatic = crate::canonical::aromatic::aromatic_bonds(structure);
-        let mut neighbors = vec![Vec::new(); n];
-        let mut bond_index = HashMap::new();
-        let mut bond_sum2 = vec![0i32; n];
+        let SkeletonTables {
+            neighbors,
+            bond_index,
+            bond_sum2,
+        } = skeleton_tables(structure);
         let pinned = structure.atoms.iter().all(|atom| atom.h_pinned);
         let charge_units: Vec<u32> = structure
             .atoms
             .iter()
             .map(|atom| (pinned && atom.charge == -1) as u32)
             .collect();
-        for (index, &(from, to, kind)) in structure.bonds.iter().enumerate() {
-            // The INPUT kekule orders carry the valence arithmetic.
-            let order2 = match kind {
-                2 => 4,
-                3 => 6,
-                4 => 3,
-                _ => 2,
-            };
-            neighbors[from].push((to, kind));
-            neighbors[to].push((from, kind));
-            bond_index.insert((from.min(to), from.max(to)), index);
-            bond_sum2[from] += order2;
-            bond_sum2[to] += order2;
-        }
         let rings = ring_systems(structure);
         let mut forbidden = forbidden_edges(structure, &neighbors, &bond_index);
         forbidden.extend(fix_special_bonds(
@@ -2667,6 +2690,22 @@ fn registration_round(context: &Context, state: &mut Registration) -> bool {
             let mut acceptors = 0u32;
             let mut possible_mobile = 0u32;
             for &(endpoint, _) in &context.neighbors[centerpoint] {
+                if std::env::var_os("INCHI_TRACE_BNS").is_some() {
+                    eprintln!(
+                        "  WALK cp={} ep={} allowed={} bond={:?} role={:?} el={} q={} H={} cu={} sum2={} heavy={}",
+                        centerpoint + 1,
+                        endpoint + 1,
+                        context.allowed_edge(centerpoint, endpoint),
+                        context.bond_type(state, centerpoint, endpoint),
+                        context.endpoint(state, endpoint),
+                        context.structure.atoms[endpoint].element,
+                        context.structure.atoms[endpoint].charge,
+                        context.hydrogens[endpoint],
+                        context.charge_units[endpoint],
+                        context.bond_sum2[endpoint],
+                        context.neighbors[endpoint].len(),
+                    );
+                }
                 if !context.allowed_edge(centerpoint, endpoint) {
                     continue;
                 }
@@ -2699,6 +2738,14 @@ fn registration_round(context: &Context, state: &mut Registration) -> bool {
                 possible_mobile += mobile as u32;
                 ends.push(endpoint);
                 groups.push(state.group_of[endpoint].unwrap_or(0));
+            }
+            if std::env::var_os("INCHI_TRACE_BNS").is_some() {
+                eprintln!(
+                    "CAND start={} cp={} ends={:?} donors={donors} acceptors={acceptors} mobile={possible_mobile}",
+                    start + 1,
+                    centerpoint + 1,
+                    ends.iter().map(|e| e + 1).collect::<Vec<_>>()
+                );
             }
             if ends.len() <= 1 || possible_mobile == 0 || donors == 0 || acceptors == 0 {
                 continue;
@@ -4318,6 +4365,32 @@ pub fn tautomeric_bond_marks(structure: &Structure, hydrogens: &[u32]) -> Vec<bo
         marks[index] = true;
     }
     marks
+}
+
+/// SetForbiddenEdges + fix_special_bonds (ichi_bns.c 5466, run before
+/// the (DE)PROTONATION passes): per bond, the BNS_EDGE_FORBIDDEN_MASK
+/// every later reference search — the hard proton rides included —
+/// refuses to cross. The registration's walk reads the same set through
+/// its context; this is the stand-alone reading the proton passes take.
+pub(crate) fn forbidden_bonds(structure: &Structure, hydrogens: &[u32]) -> Vec<bool> {
+    let SkeletonTables {
+        neighbors,
+        bond_index,
+        bond_sum2,
+    } = skeleton_tables(structure);
+    let rings = ring_systems(structure);
+    let mut forbidden = forbidden_edges(structure, &neighbors, &bond_index);
+    forbidden.extend(fix_special_bonds(
+        structure,
+        hydrogens,
+        &neighbors,
+        &bond_index,
+        &bond_sum2,
+        &rings.system,
+    ));
+    (0..structure.bonds.len())
+        .map(|index| forbidden.contains(&index))
+        .collect()
 }
 
 pub fn mobile_groups(structure: &Structure, hydrogens: &[u32], ranks: &[u32]) -> Vec<MobileGroup> {
