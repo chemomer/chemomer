@@ -459,7 +459,6 @@ fn fix_special_bonds(
             let mut om_positions: Vec<usize> = Vec::new();
             let mut num_x = 0u32;
             let mut num_other = 0u32;
-            let mut other_pos = None;
             for (position, &(neigh, kind)) in neighbors[center].iter().enumerate() {
                 let neigh_element = structure.atoms[neigh].element.as_str();
                 let terminal = neighbors[neigh].len() == 1;
@@ -492,7 +491,6 @@ fn fix_special_bonds(
                     num_x += 1;
                 } else {
                     num_other += 1;
-                    other_pos = Some(position);
                 }
             }
             if excess == 2 {
