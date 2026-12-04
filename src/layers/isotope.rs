@@ -80,68 +80,38 @@ impl LayerEmitter for IsotopeLayer {
     }
 }
 
-/// The isotopically-informed canonical numbering: the blind numbering
-/// with each symmetry class's marked atoms moved to the class's
-/// smallest ranks. A marked atom carries a heavy isotope or a fixed
-/// isotopic-H load; its sort key reads (mass delta, T, D) ascending —
-/// the reference's `iso_sort_key` packing (ichiisot.c
-/// `make_iso_sort_key`, H-counts inside the mass delta), unmarked
-/// atoms LAST (`EMPTY_ISO_SORT_KEY`). The reference realizes this as
-/// a second canonicalization seeded from the base classes with the
-/// iso keys as the auxiliary rank (ichican2.c CanonGraph06, the aux
-/// ranking built from `nSymmRankBase` + `iso_sort_keyBase`); within a
-/// class the base connection table ties, so the iso rows decide, and
-/// they minimize with the marked atoms at the class's smallest
-/// canonical numbers — identical to reassigning the class's rank
-/// slots, marked atoms first. Unmarked members keep their blind
-/// relative order.
+/// The isotopically-informed canonical numbering: the reference's
+/// second canonicalization (ichican2.c `CanonGraph06`), re-descending
+/// from the same base partition as the plain pass, ordered by the
+/// pass-1 classes plus the iso keys, and compared at the terminals by
+/// the layer-4 iso rows. A marked atom carries a heavy isotope or a
+/// fixed isotopic-H load; its key is `(iso_atw_diff, T, D)` with the
+/// internal delta — a molfile's raw zero mass difference reads +1
+/// (mol2atom.c 588) — the empty key LAST (`EMPTY_ISO_SORT_KEY`).
+/// Exchangeable carriers keep their hydrogen in the mobile group and
+/// key on the heavy delta alone (ichican2.c 5954-5966). When no
+/// pass-1 class splits on a key the reference copies its pass-1
+/// numbering, and so does this.
 pub fn isotope_informed_ranks(structure: &Structure) -> Vec<u32> {
-    let ranks = crate::layers::hydrogen::canonical_ranks_for(structure);
     let exchangeable = exchangeable_sites(structure);
-    let marks: Vec<Option<(i32, u32, u32)>> = (0..structure.atoms.len())
-        .map(|index| mark_of(structure, index, &exchangeable))
+    let keys: Vec<Option<crate::canonical::IsoKey>> = (0..structure.atoms.len())
+        .map(|index| {
+            mark_of(structure, index, &exchangeable).map(|(delta, t, d)| {
+                let internal = if delta == 0 {
+                    1
+                } else if delta > 0 {
+                    delta + 1
+                } else {
+                    delta
+                };
+                (internal, t, d)
+            })
+        })
         .collect();
-    if marks.iter().all(Option::is_none) {
-        return ranks;
-    }
     let (adjacency, invariants) = crate::canonical::graph_of(structure);
     let counts = standardization::adjusted_hydrogens(structure);
-    let mask = crate::canonical::tautomer::endpoint_mask(structure, &counts);
     let groups = crate::canonical::main_canon_groups(structure, &counts);
-    let (_, symmetry) = crate::canonical::canonical_ranks_and_symmetry(
-        &adjacency,
-        &invariants,
-        &crate::canonical::tautomer::without_mobile_h(&counts, &mask),
-        &groups,
-    );
-    let mut informed = ranks.clone();
-    // One class at a time: its rank slots (sorted), its members
-    // (marked ascending by key, then unmarked by blind rank).
-    let mut classes: Vec<Vec<usize>> = Vec::new();
-    for atom in 0..structure.atoms.len() {
-        let position = classes
-            .iter()
-            .position(|members| symmetry[members[0]] == symmetry[atom]);
-        match position {
-            Some(index) => classes[index].push(atom),
-            None => classes.push(vec![atom]),
-        }
-    }
-    for members in &classes {
-        let mut slots: Vec<u32> = members.iter().map(|&atom| ranks[atom]).collect();
-        slots.sort_unstable();
-        let mut ordered: Vec<usize> = members.clone();
-        // Marked atoms first (ascending iso key — `EMPTY_ISO_SORT_KEY`
-        // holds the blind order's tail, never the head).
-        ordered.sort_by_key(|&atom| match marks[atom] {
-            Some(key) => (0u8, key, ranks[atom]),
-            None => (1u8, (0, 0, 0), ranks[atom]),
-        });
-        for (&atom, &slot) in ordered.iter().zip(&slots) {
-            informed[atom] = slot;
-        }
-    }
-    informed
+    crate::canonical::canonical_ranks_isotopic(&adjacency, &invariants, &counts, &groups, &keys)
 }
 
 /// The atom's isotopic mark: `Some((mass delta, T, D))` for a heavy

@@ -43,6 +43,26 @@ pub(crate) fn encoded_hydrogen(hydrogens: u32) -> u32 {
     }
 }
 
+/// An atom's isotopic key for the isotopic canonicalization: the
+/// reference's `make_iso_sort_key` semantics — `(iso_atw_diff, T, D)`
+/// with the internal `iso_atw_diff` (a molfile's zero mass difference
+/// reads +1, mol2atom.c 588). Ordering: a real key sorts before the
+/// empty key, and keys order by `iso_atw_diff`, then T, then D (the
+/// packing multiplies the delta by `AT_ISO_SORT_KEY_MULT` cubed,
+/// ichiisot.c `make_iso_sort_key`).
+pub type IsoKey = (i32, u32, u32);
+
+/// The iso row comparison key: marked atoms first (their
+/// `iso_sort_key` is a real number), the empty key LAST — the
+/// reference's `EMPTY_ISO_SORT_KEY = LONG_MAX` in the layer-4
+/// terminal compare (ichican2.c `CtPartCompare`).
+fn iso_row(key: Option<IsoKey>) -> (u8, i32, u32, u32) {
+    match key {
+        Some((delta, t, d)) => (0, delta, t, d),
+        None => (1, 0, 0, 0),
+    }
+}
+
 /// Development tracing, enabled with `INCHI_TRACE_CANON=1`. The output
 /// mirrors the reference's `PartitionColorVertex` / L-loop dumps so the
 /// two search trees can be diffed level by level.
@@ -331,8 +351,9 @@ pub fn canonical_ranks_and_symmetry(
         eprintln!("{line}");
     }
 
-    let (informed, informed_orbits) =
-        search_stage_two(adjacency, base, &aux_rank, hydrogens, groups, n, adjacency);
+    let (informed, informed_orbits) = search_stage_two(
+        adjacency, base, &aux_rank, hydrogens, None, groups, n, adjacency,
+    );
     let ranks: Vec<u32> = (0..n).map(|atom| informed.rank_of(atom)).collect();
     // The stage-two orbits: the walk's theta partition (ichican2.c
     // CanonGraph's UnorderedPartition) — union-find over the cycles of
@@ -359,6 +380,75 @@ fn orbit_minima(ranks: &[u32], orbits: &Orbits) -> Vec<u32> {
     (0..n)
         .map(|atom| min_by_root[orbits.representative(atom)])
         .collect()
+}
+
+/// The isotopic second canonicalization — the reference's
+/// `CanonGraph06` rerun over the same token graph (ichican2.c
+/// 5921-6212). Stage two re-descends from the same base partition,
+/// with the auxiliary ordering read from (pass-1 class, iso key), and
+/// the terminal compare extended by the layer-4 iso rows. When no
+/// pass-1 class carries differing keys the reference copies the
+/// pass-1 results (the `CANON_FLAG_ISO_TAUT_DIFF` check, 6092-6111),
+/// and so does this.
+pub fn canonical_ranks_isotopic(
+    adjacency: &[Vec<usize>],
+    invariants: &[(u16, u16)],
+    hydrogens: &[u32],
+    groups: &[(u32, Vec<usize>)],
+    iso_keys: &[Option<IsoKey>],
+) -> Vec<u32> {
+    let n = adjacency.len();
+    let (pass_one, symmetry) =
+        canonical_ranks_and_symmetry(adjacency, invariants, hydrogens, groups);
+    let mut first_key: std::collections::BTreeMap<u32, Option<IsoKey>> =
+        std::collections::BTreeMap::new();
+    let mut splits = false;
+    for atom in 0..n {
+        match first_key.get(&symmetry[atom]) {
+            None => {
+                first_key.insert(symmetry[atom], iso_keys[atom]);
+            }
+            Some(&key) => {
+                if key != iso_keys[atom] {
+                    splits = true;
+                }
+            }
+        }
+    }
+    if !splits {
+        return pass_one;
+    }
+    // The auxiliary ordering: (pass-1 class, iso key), the empty key
+    // LAST (`EMPTY_ISO_SORT_KEY = LONG_MAX`), made equitable. Only
+    // the order of the keys matters, so they pair to dense ordinals.
+    let mut distinct: Vec<Option<IsoKey>> = iso_keys.to_vec();
+    distinct.sort_by_key(|&key| iso_row(key));
+    distinct.dedup();
+    let ordinal = |key: Option<IsoKey>| -> u32 {
+        distinct
+            .binary_search_by(|probe| iso_row(*probe).cmp(&iso_row(key)))
+            .expect("every key is in the distinct list") as u32
+    };
+    let aux_invariants: Vec<(u32, u32)> = (0..n)
+        .map(|atom| (symmetry[atom], ordinal(iso_keys[atom])))
+        .collect();
+    let mut aux = Partition::initial_pair(&aux_invariants);
+    aux.refine(adjacency);
+    let aux_rank: Vec<u32> = (0..n).map(|atom| aux.rank_of(atom)).collect();
+    // The same H-free seed the pass-1 stage-two search descends from:
+    // both reference calls receive the identical base partition.
+    let hfree = hfree_canonical(adjacency, invariants);
+    let (informed, _) = search_stage_two(
+        adjacency,
+        &hfree.h_seed,
+        &aux_rank,
+        hydrogens,
+        Some(iso_keys),
+        groups,
+        n,
+        adjacency,
+    );
+    (0..n).map(|atom| informed.rank_of(atom)).collect()
 }
 
 /// The stereo-informed ranking verdict: ranks and symmetry of the
@@ -894,8 +984,16 @@ pub fn taut_ranks_and_symmetry(
         aux.refine(&refine_view);
         let aux_rank: Vec<u32> = (0..total).map(|node| aux.rank_of(node)).collect();
         let base = &hfree.h_seed;
-        let (informed, informed_orbits) =
-            search_stage_two(&augmented, base, &aux_rank, hydrogens, &[], n, &refine_view);
+        let (informed, informed_orbits) = search_stage_two(
+            &augmented,
+            base,
+            &aux_rank,
+            hydrogens,
+            None,
+            &[],
+            n,
+            &refine_view,
+        );
         let informed_ranks: Vec<u32> = (0..total).map(|node| informed.rank_of(node)).collect();
         orbit_minima(&informed_ranks, &informed_orbits)
     };
@@ -947,8 +1045,16 @@ pub fn taut_ranks_and_symmetry(
         aux.refine(&refine_view);
         let aux_rank: Vec<u32> = (0..total).map(|node| aux.rank_of(node)).collect();
         let base = &stereo.h_seed;
-        let (informed, informed_orbits) =
-            search_stage_two(&augmented, base, &aux_rank, hydrogens, &[], n, &refine_view);
+        let (informed, informed_orbits) = search_stage_two(
+            &augmented,
+            base,
+            &aux_rank,
+            hydrogens,
+            None,
+            &[],
+            n,
+            &refine_view,
+        );
         stereo_ranks = (0..total).map(|node| informed.rank_of(node)).collect();
         stereo_atom_symmetry = orbit_minima(&stereo_ranks, &informed_orbits)[..n].to_vec();
     }
@@ -1229,11 +1335,13 @@ fn descend_hfree(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn search_stage_two(
     adjacency: &[Vec<usize>],
     aux: &Partition,
     aux_rank: &[u32],
     hydrogens: &[u32],
+    iso_keys: Option<&[Option<IsoKey>]>,
     groups: &[(u32, Vec<usize>)],
     atom_bound: usize,
     refine_adjacency: &[Vec<usize>],
@@ -1248,6 +1356,7 @@ fn search_stage_two(
         refine_adjacency,
         aux_rank,
         hydrogens,
+        iso_keys,
         groups,
         &mut first,
         &mut best,
@@ -1267,6 +1376,7 @@ fn descend_hinformed(
     refine_adjacency: &[Vec<usize>],
     aux_rank: &[u32],
     hydrogens: &[u32],
+    iso_keys: Option<&[Option<IsoKey>]>,
     groups: &[(u32, Vec<usize>)],
     first: &mut Option<Partition>,
     best: &mut Option<Partition>,
@@ -1279,6 +1389,18 @@ fn descend_hinformed(
             let leaf = resolved_leaf(partition, refine_adjacency, atom_bound);
             let ranks = leaf.ranks();
             let table = ConnectionTable::build(ranks, adjacency);
+            // The isotopic row vector (layer 4 of the reference's
+            // terminal compare): empty when this pass carries no
+            // isotopic keys, so the closure costs nothing for the
+            // plain passes.
+            let iso_rows = |p: &Partition| -> Vec<(u8, i32, u32, u32)> {
+                match iso_keys {
+                    None => Vec::new(),
+                    Some(keys) => (0..atom_bound)
+                        .map(|position| iso_row(keys[p.at_number()[position]]))
+                        .collect(),
+                }
+            };
             // Table-equal terminals are automorphic images: fold the
             // position-wise mapping into the orbit partition. The
             // hydrogen rows cover the atoms only — the t-group tail's
@@ -1289,6 +1411,7 @@ fn descend_hinformed(
                         hydrogens[other.at_number()[position]]
                             == hydrogens[leaf.at_number()[position]]
                     })
+                    && iso_rows(other) == iso_rows(&leaf)
             };
             // The winner compare's full equality — table, hydrogen
             // layer, t-group rows all level — the reference's layered
@@ -1318,7 +1441,7 @@ fn descend_hinformed(
                         })
                         .collect()
                 };
-                rows(&leaf) == rows(other)
+                rows(&leaf) == rows(other) && iso_rows(&leaf) == iso_rows(other)
             };
             if let Some(first_partition) = first {
                 if matches(first_partition) {
@@ -1391,7 +1514,20 @@ fn descend_hinformed(
                                 // would invert (see `encoded_hydrogen`).
                                 std::cmp::Ordering::Less => true,
                                 std::cmp::Ordering::Greater => false,
-                                std::cmp::Ordering::Equal => rows(&leaf) > rows(best_partition),
+                                std::cmp::Ordering::Equal => {
+                                    match rows(&leaf).cmp(&rows(best_partition)) {
+                                        std::cmp::Ordering::Greater => true,
+                                        std::cmp::Ordering::Less => false,
+                                        // The isotopic rows decide last, and the
+                                        // SMALLER vector wins: a marked atom's
+                                        // real key sorts before the empty key, so
+                                        // the isotope takes the earlier position
+                                        // (ichican2.c CtPartCompare layer 4).
+                                        std::cmp::Ordering::Equal => {
+                                            iso_rows(&leaf) < iso_rows(best_partition)
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -1452,6 +1588,7 @@ fn descend_hinformed(
             refine_adjacency,
             aux_rank,
             hydrogens,
+            iso_keys,
             groups,
             first,
             best,
