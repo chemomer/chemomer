@@ -1801,7 +1801,6 @@ fn charge_round(context: &Context, state: &mut Registration) -> bool {
                 if context.register_c_points(state, iat1, iat2) {
                     changed = true;
                 }
-                return changed;
             }
         }
         i1 = i3;
