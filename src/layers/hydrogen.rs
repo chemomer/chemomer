@@ -39,18 +39,17 @@ pub fn mobile_charges(structure: &Structure) -> i32 {
 
 /// The canonical ranks the /h and /i layers speak: the heavy-atom
 /// numbering under the standardized hydrogen counts (explicit H
-/// atoms are invisible vertices — see `graph_of`).
+/// atoms are invisible vertices — see `graph_of`). The counts are the
+/// atoms' ATTACHED hydrogens, mobile ones included: the reference's
+/// canonical invariant reads the endpoint's hydrogen even when it
+/// rides a t-group, so a registered endpoint ranks by its hydrogen
+/// against an unregistered twin (the identity/breadth5-7348 tie), not
+/// as a hydrogen-less atom.
 pub fn canonical_ranks_for(structure: &Structure) -> Vec<u32> {
     let (adjacency, invariants) = crate::canonical::graph_of(structure);
     let counts = standardization::adjusted_hydrogens(structure);
-    let mask = crate::canonical::tautomer::endpoint_mask(structure, &counts);
     let groups = crate::canonical::main_canon_groups(structure, &counts);
-    crate::canonical::canonical_ranks(
-        &adjacency,
-        &invariants,
-        &crate::canonical::tautomer::without_mobile_h(&counts, &mask),
-        &groups,
-    )
+    crate::canonical::canonical_ranks(&adjacency, &invariants, &counts, &groups)
 }
 
 /// The numbering the t-group-bearing structures speak: the

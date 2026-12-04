@@ -271,7 +271,12 @@ pub fn aux_info(
         .map(|(index, _)| index)
         .collect();
     if taut_groups.len() > 1 {
-        let atom_of_rank = |rank: u32| ranks_aux.iter().position(|&r| r == rank);
+        // The member ranks re-resolve through the numbering the groups
+        // were rendered with (`ranks` — the layer numbering whose order
+        // also fixes the identifier's group positions); the aux's own
+        // `ranks_aux` may speak another model (the NON-TAUT pass under
+        // DoNotAddH) and cannot map them.
+        let atom_of_rank = |rank: u32| ranks.iter().position(|&r| r == rank);
         let mut signatures: std::collections::BTreeMap<Vec<u32>, Vec<usize>> = Default::default();
         for index in &taut_groups {
             let group = &groups[*index];
