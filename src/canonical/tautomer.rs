@@ -2222,10 +2222,12 @@ fn set_atom_bond_type(
 }
 
 /// The salt-subtype bits (incomdef.h:97): H-donor, (-)-donor,
-/// acceptor.
+/// acceptor; the p-variants mark the possible donor/acceptor.
 const SALT_DONOR_H: u8 = 1;
 const SALT_DONOR_NEG: u8 = 2;
 const SALT_ACCEPTOR: u8 = 4;
+const SALT_P_DONOR: u8 = 8;
+const SALT_P_ACCEPTOR: u8 = 16;
 
 /// The reference's GetSaltChargeType: a terminal O/S/Se/Te of standard
 /// valence on an unsaturated, uncharged carbon (SALT_WITH_PROTONS=1
@@ -2356,6 +2358,69 @@ fn group_h_and_neg(context: &Context, state: &Registration, group: usize) -> (i3
     (mobile, negative)
 }
 
+/// The reference's GetOtherSaltType (type 2): a thiol or thiolate
+/// S/Se/Te on a carbon with all single bonds — C-SH, C-S(-) — a
+/// non-tautomeric proton donor (or the thiolate acceptor) the salt
+/// machinery and the exchangeable-isotope scan both read.
+fn other_salt_type(context: &Context, state: &Registration, atom: usize) -> Option<u8> {
+    let record = &context.structure.atoms[atom];
+    if context.neighbors[atom].len() != 1
+        || context.bond_sum2[atom] != 2
+        || usize::from(context.hydrogens[atom] == 1) + usize::from(record.charge == -1) != 1
+        || !matches!(record.element.as_str(), "S" | "Se" | "Te")
+    {
+        return None;
+    }
+    // nGetEndpointInfo: the donor side only.
+    if context.endpoint(state, atom) != Some(Role::Donor) {
+        return None;
+    }
+    let (carbon, _) = context.neighbors[atom][0];
+    let carbon_record = &context.structure.atoms[carbon];
+    if carbon_record.element != "C"
+        || carbon_record.charge != 0
+        || context.bond_sum2[carbon] / 2 != context.neighbors[carbon].len() as i32
+    {
+        return None;
+    }
+    Some(if context.hydrogens[atom] == 1 {
+        SALT_DONOR_H
+    } else {
+        SALT_P_ACCEPTOR
+    })
+}
+
+/// MakeIsotopicHGroup's candidate scan (ichitaut.c 4246-4266): per
+/// atom, whether its isotopic hydrogen reads as exchangeable in the /i
+/// layer — a registered endpoint whose group holds hydrogen, or a
+/// non-tautomeric heteroatom with hydrogen that may donate it: the
+/// terminal O/S on an unsaturated carbon (GetSaltChargeType), an
+/// endpoint beside a centerpoint (GetOtherSaltChargeType, bAccept_O),
+/// a thiol beside a saturated carbon (GetOtherSaltType), the acidic-H
+/// and acidic-minus classes, or a nitrogen carrying hydrogen
+/// (bHasOtherExchangableH). Methanol's O-D stays fixed; an aniline's,
+/// a pyrrole's or a thiol's reads exchangeable.
+pub(crate) fn exchangeable_h_sites(structure: &Structure, hydrogens: &[u32]) -> Vec<bool> {
+    let context = Context::new(structure, hydrogens);
+    let (_, state) = build_links(&context);
+    let mut protons = crate::canonical::protons::ProtonContext::new(structure);
+    protons.h = hydrogens.to_vec();
+    (0..structure.atoms.len())
+        .map(|atom| match state.group_of[atom] {
+            Some(group) => group_h_and_neg(&context, &state, group).0 > 0,
+            None => {
+                hydrogens[atom] > 0
+                    && (salt_charge_type(&context, &state, atom).is_some()
+                        || other_salt_charge_type(&context, &state, atom).is_some()
+                        || other_salt_type(&context, &state, atom).is_some()
+                        || crate::canonical::protons::acidic_hydrogen_type(&protons, atom)
+                        || crate::canonical::protons::has_acidic_minus(&protons, atom)
+                        || crate::canonical::protons::has_other_exchangeable_h(&protons, atom))
+            }
+        })
+        .collect()
+}
+
 /// One salt round, the reference's MarkSaltChargeGroups (salt step 0):
 /// pair each H/(-)-donor candidate against each acceptor candidate in
 /// both orders; the balanced network confirms (ALT_PATH_MODE_4_SALT —
@@ -2453,8 +2518,6 @@ fn salt_round(context: &Context, state: &mut Registration) -> bool {
 fn merge_salt_round(context: &Context, state: &mut Registration) -> bool {
     let n = context.structure.atoms.len();
     let proton_context = crate::canonical::protons::ProtonContext::new(context.structure);
-    const SALT_P_DONOR: u8 = 8;
-    const SALT_P_ACCEPTOR: u8 = 16;
     const DONOR_ALL: u8 = SALT_DONOR_NEG | SALT_DONOR_H | SALT_P_ACCEPTOR | SALT_P_DONOR;
     const DONOR_NEG2: u8 = SALT_DONOR_NEG | SALT_P_ACCEPTOR;
     const DONOR_H2: u8 = SALT_DONOR_H | SALT_P_DONOR;
