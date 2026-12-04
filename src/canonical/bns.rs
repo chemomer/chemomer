@@ -1259,7 +1259,11 @@ pub(crate) struct AcidRoute {
 /// reported separately. The path decides which member's hydrogen
 /// leaves and which acid receives it; the caller reads the two from
 /// these deltas, never from the pair it named.
-pub(crate) fn rem_proton_route_moved(net: &Network, donor: usize, acceptor: usize) -> AcidRoute {
+pub(crate) fn rem_proton_route_moved(
+    net: &mut Network,
+    donor: usize,
+    acceptor: usize,
+) -> AcidRoute {
     let donor_star = group_vertex_of(net, donor, Kind::TGroup);
     let acid_star = group_vertex_of(net, acceptor, Kind::TGroup);
     let (Some(donor_star), Some(acid_star)) = (donor_star, acid_star) else {
@@ -1278,45 +1282,52 @@ pub(crate) fn rem_proton_route_moved(net: &Network, donor: usize, acceptor: usiz
         return AcidRoute::default();
     }
     let before: Vec<i32> = net.edges.iter().map(|edge| edge.flow).collect();
-    let mut work = net.clone();
+    let base_edges = net.edges.len();
+    let old_cap = net.verts[acid_star].st_cap;
     let mut ndots = 0;
-    add_new_vertex_cap(&mut work, donor_star, 1, &mut ndots);
-    add_st_cap(&mut work, acid_star, donor_star, &mut ndots);
+    add_new_vertex_cap(net, donor_star, 1, &mut ndots);
+    add_st_cap(net, acid_star, donor_star, &mut ndots);
     if ndots < 0 || ndots % 2 != 0 {
+        restore_alt_path_plant(net, base_edges, donor_star, acid_star, old_cap);
         return AcidRoute::default();
     }
     let mut sum = 0;
     let ok = loop {
-        let delta = balanced_network_search(&mut work);
+        let delta = balanced_network_search(net);
         if delta <= 0 {
             break delta == 0 && 2 * sum >= ndots;
         }
         sum += delta;
     };
-    let bonds: Vec<(usize, usize, i32)> = (0..net.edges.len())
-        .filter(|&index| work.edges[index].flow != before[index])
+    let bonds: Vec<(usize, usize, i32)> = (0..base_edges)
+        .filter(|&index| net.edges[index].flow != before[index])
         .filter_map(|index| {
             let edge = &net.edges[index];
             let (a, b) = (edge.a as usize, edge.b as usize);
             // Atom-atom bonds only; the group/star edges are the
             // virtual plumbing.
             (net.verts[a].kind == Kind::Atom && net.verts[b].kind == Kind::Atom)
-                .then(|| (a.min(b), a.max(b), work.edges[index].flow - before[index]))
+                .then(|| (a.min(b), a.max(b), net.edges[index].flow - before[index]))
         })
         .collect();
-    let member_deltas = |star: usize| -> Vec<(usize, i32)> {
+    let member_deltas = |net: &Network, star: usize| -> Vec<(usize, i32)> {
         net.verts[star]
             .adj
             .iter()
             .filter_map(|&index| {
-                let other = net.other(index as usize, star);
-                let delta = work.edges[index as usize].flow - before[index as usize];
+                let index = index as usize;
+                if index >= base_edges {
+                    return None;
+                }
+                let other = net.other(index, star);
+                let delta = net.edges[index].flow - before[index];
                 (net.verts[other].kind == Kind::Atom && delta != 0).then_some((other, delta))
             })
             .collect()
     };
-    let donors = member_deltas(donor_star);
-    let acids = member_deltas(acid_star);
+    let donors = member_deltas(net, donor_star);
+    let acids = member_deltas(net, acid_star);
+    restore_alt_path_plant(net, base_edges, donor_star, acid_star, old_cap);
     if std::env::var_os("INCHI_TRACE_PROTON").is_some() {
         eprintln!(
             "REM_PROTON donor={donor} acceptor={acceptor} dots={ndots} sum={sum} -> {ok} moved={bonds:?} donors={donors:?} acids={acids:?}"
@@ -1327,6 +1338,26 @@ pub(crate) fn rem_proton_route_moved(net: &Network, donor: usize, acceptor: usiz
         bonds,
         donors,
         acids,
+    }
+}
+
+/// bRestoreBnsAfterCheckAltPath under BNS_EF_SAVE_ALL: the planted dot
+/// vertex and its edge go, the flow changes stay, and the acceptor's
+/// st-cap raise is undone only when the ride's own flow fits the old
+/// capacity (ichi_bns.c 7518) — a ride that pushed a unit through the
+/// star leaves the raise standing for the next round.
+fn restore_alt_path_plant(
+    net: &mut Network,
+    base_edges: usize,
+    donor_star: usize,
+    acceptor_star: usize,
+    old_cap: i32,
+) {
+    net.edges.truncate(base_edges);
+    net.verts[donor_star].adj.pop();
+    net.verts.pop();
+    if net.verts[acceptor_star].st_flow <= old_cap {
+        net.verts[acceptor_star].st_cap = old_cap;
     }
 }
 
@@ -1659,7 +1690,7 @@ fn raise_zero_cap_bonds(verts: &mut [Vertex], edges: &mut [Edge], atom: usize) {
 /// side, the (+) charge group as the acceptor side): one dot vertex
 /// on the t-group star, one st-cap raise on the charge-group star,
 /// and every flow change the augmentation made reports per site.
-pub(crate) fn star_ride(net: &Network, donor_star: usize, acceptor_star: usize) -> StarRide {
+pub(crate) fn star_ride(net: &mut Network, donor_star: usize, acceptor_star: usize) -> StarRide {
     let mut ride = StarRide::default();
     if net.verts[donor_star].st_flow == 0 {
         return ride;
@@ -1668,16 +1699,18 @@ pub(crate) fn star_ride(net: &Network, donor_star: usize, acceptor_star: usize) 
         return ride;
     }
     let before: Vec<i32> = net.edges.iter().map(|edge| edge.flow).collect();
-    let mut work = net.clone();
+    let base_edges = net.edges.len();
+    let old_cap = net.verts[acceptor_star].st_cap;
     let mut ndots = 0;
-    add_new_vertex_cap(&mut work, donor_star, 1, &mut ndots);
-    add_st_cap(&mut work, acceptor_star, donor_star, &mut ndots);
+    add_new_vertex_cap(net, donor_star, 1, &mut ndots);
+    add_st_cap(net, acceptor_star, donor_star, &mut ndots);
     if ndots < 0 || ndots % 2 != 0 {
+        restore_alt_path_plant(net, base_edges, donor_star, acceptor_star, old_cap);
         return ride;
     }
     let mut sum = 0;
     let ok = loop {
-        let delta = balanced_network_search(&mut work);
+        let delta = balanced_network_search(net);
         if delta <= 0 {
             break delta == 0 && 2 * sum >= ndots;
         }
@@ -1685,10 +1718,11 @@ pub(crate) fn star_ride(net: &Network, donor_star: usize, acceptor_star: usize) 
     };
     ride.route = ok;
     if !ok {
+        restore_alt_path_plant(net, base_edges, donor_star, acceptor_star, old_cap);
         return ride;
     }
-    for (index, edge) in net.edges.iter().enumerate() {
-        let delta = work.edges[index].flow - before[index];
+    for (index, edge) in net.edges.iter().enumerate().take(base_edges) {
+        let delta = edge.flow - before[index];
         if delta == 0 {
             continue;
         }
@@ -1712,6 +1746,7 @@ pub(crate) fn star_ride(net: &Network, donor_star: usize, acceptor_star: usize) 
             _ => {}
         }
     }
+    restore_alt_path_plant(net, base_edges, donor_star, acceptor_star, old_cap);
     ride
 }
 
@@ -2161,41 +2196,41 @@ mod tests {
         // acidic =O star hang off the skeleton; the planted dots
         // travel s -> dot -> donor star -> N - C(=O) - acid star -> t,
         // exactly the fixture identity/breadth-580 shape.
-        let net = net(
+        let mut net = net(
             5,
             &[(0, 1, 1), (1, 2, 2), (1, 3, 1), (3, 4, 1)],
             &[0, 1, 1, 0, 0],
             &[Some(0), None, Some(1), None, None],
             &[true, false, false, false, false],
         );
-        assert!(rem_proton_route_moved(&net, 0, 2).route);
+        assert!(rem_proton_route_moved(&mut net, 0, 2).route);
     }
 
     #[test]
     fn a_rem_proton_route_needs_an_acidic_star_member() {
         // Same skeleton with the carbonyl oxygen unregistered: no
         // acceptor-side star, no route — the N-H stays.
-        let net = net(
+        let mut net = net(
             5,
             &[(0, 1, 1), (1, 2, 2), (1, 3, 1), (3, 4, 1)],
             &[0, 1, 1, 0, 0],
             &[Some(0), None, None, None, None],
             &[true, false, false, false, false],
         );
-        assert!(!rem_proton_route_moved(&net, 0, 2).route);
+        assert!(!rem_proton_route_moved(&mut net, 0, 2).route);
     }
 
     #[test]
     fn a_flowless_donor_star_refuses_the_route_before_the_search() {
         // The reference's precheck: the dot side must carry flow — a
         // registered donor without its hydrogen plants no dots.
-        let net = net(
+        let mut net = net(
             5,
             &[(0, 1, 1), (1, 2, 2), (1, 3, 1), (3, 4, 1)],
             &[0, 1, 1, 0, 0],
             &[Some(0), None, Some(1), None, None],
             &[false, false, false, false, false],
         );
-        assert!(!rem_proton_route_moved(&net, 0, 2).route);
+        assert!(!rem_proton_route_moved(&mut net, 0, 2).route);
     }
 }

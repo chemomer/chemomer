@@ -996,6 +996,30 @@ pub(crate) fn has_acidic_minus(context: &ProtonContext, atom: usize) -> bool {
     typ & AA_SIMPLE_TYP1 != 0 && mask & AA_SIMPLE_MSK1 != 0
 }
 
+/// bHasAcidicHydrogen exactly as the reference writes it (ichi_bns.c
+/// 4273-4283): the type matches an AR_SIMPLE class and the mask is
+/// merely nonzero — the table's mask half is tested for being nonzero,
+/// never ANDed in. MakeIsotopicHGroup's candidate scan reads this
+/// form; the strict-mask reading above serves the removal passes.
+pub(crate) fn acidic_hydrogen_type(context: &ProtonContext, atom: usize) -> bool {
+    if context.charge[atom] != 0 || context.h[atom] == 0 {
+        return false;
+    }
+    let (typ, mask) = atom_charge_type(context, atom);
+    typ & AR_SIMPLE_TYP1 != 0 && mask != 0
+}
+
+/// bHasOtherExchangableH (ichi_bns.c 4290-4299): a nitrogen carrying
+/// hydrogen — ATT_ATOM_N under ATBIT_NP_H — the "other exchangeable
+/// hydrogen" every amine, aniline and pyrrole-type N-H carries.
+pub(crate) fn has_other_exchangeable_h(context: &ProtonContext, atom: usize) -> bool {
+    if context.h[atom] == 0 {
+        return false;
+    }
+    let (typ, mask) = atom_charge_type(context, atom);
+    typ & att::ATOM_N != 0 && mask & atbit::NP_H != 0
+}
+
 /// The counted charge total (the reference's ATTOT_TOT_CHARGE):
 /// charges contribute only from atoms the classifier lets through to
 /// `count_mask_bits`. A cation beside an unusual-valence neighbor —
@@ -1220,44 +1244,46 @@ fn acidic_atoms(context: &ProtonContext) -> Vec<bool> {
 /// Every pass re-reads both stars from the updated H/charge/bond
 /// state.
 fn hard_remove_hplus_np(context: &mut ProtonContext) -> (u32, Vec<(usize, usize, u32, u8)>) {
+    // The reference creates the three stars ONCE, before its loop
+    // (ichi_bns.c 4882-4898); every later round runs on the same
+    // network with the previous ride's flows still in it — the
+    // memberships never re-read the changed H/charge state.
+    let plus = plus_group(context);
+    let h_star = hard_h_star(context);
+    if plus.is_empty() || h_star.is_empty() {
+        return (0, Vec::new());
+    }
+    // The (-) group: the same PR_HARD classes at charge 0 or -1,
+    // without the H-star's valence gates.
+    let minus: Vec<(usize, bool)> = (0..context.element.len())
+        .filter_map(|atom| {
+            let (typ, mask) = atom_charge_type(context, atom);
+            if typ & PR_HARD_TYP_H == 0 || mask & (PR_HARD_MSK_NP | PR_HARD_MSK_OS) == 0 {
+                return None;
+            }
+            match context.charge[atom] {
+                0 => Some((atom, false)),
+                -1 => Some((atom, true)),
+                _ => None,
+            }
+        })
+        .collect();
+    // The ride network: the skeleton at the standard flow
+    // convention, then the three stars in the reference's
+    // creation order — (+) group, (-) group, H-group.
+    let (mut net, donor_star, acceptor_star) =
+        crate::canonical::bns::build_hnp(&crate::canonical::bns::HnpSpec {
+            bonds: skeleton_flows(context),
+            max_flow: skeleton_caps(context),
+            plus,
+            minus,
+            h_star,
+            acidic: acidic_atoms(context),
+        });
     let mut rounds = 0;
     let mut all_moved: Vec<(usize, usize, u32, u8)> = Vec::new();
     loop {
-        let plus = plus_group(context);
-        let h_star = hard_h_star(context);
-        if plus.is_empty() || h_star.is_empty() {
-            break;
-        }
-        // The ride network: the skeleton at the standard flow
-        // convention, then the three stars in the reference's
-        // creation order — (+) group, (-) group, H-group.
-        let bonds = skeleton_flows(context);
-        let max_flow = skeleton_caps(context);
-        // The (-) group: the same PR_HARD classes at charge 0 or -1,
-        // without the H-star's valence gates.
-        let minus: Vec<(usize, bool)> = (0..context.element.len())
-            .filter_map(|atom| {
-                let (typ, mask) = atom_charge_type(context, atom);
-                if typ & PR_HARD_TYP_H == 0 || mask & (PR_HARD_MSK_NP | PR_HARD_MSK_OS) == 0 {
-                    return None;
-                }
-                match context.charge[atom] {
-                    0 => Some((atom, false)),
-                    -1 => Some((atom, true)),
-                    _ => None,
-                }
-            })
-            .collect();
-        let (net, donor_star, acceptor_star) =
-            crate::canonical::bns::build_hnp(&crate::canonical::bns::HnpSpec {
-                bonds,
-                max_flow,
-                plus,
-                minus,
-                h_star,
-                acidic: acidic_atoms(context),
-            });
-        let ride = crate::canonical::bns::star_ride(&net, donor_star, acceptor_star);
+        let ride = crate::canonical::bns::star_ride(&mut net, donor_star, acceptor_star);
         if std::env::var_os("INCHI_TRACE_PROTON").is_some() {
             eprintln!(
                 "HNP round={rounds} route={} tg={:?} cg={:?} bonds={:?}",
@@ -1408,46 +1434,50 @@ fn hard_add_acidic_protons(
     context: &mut ProtonContext,
     quota: i64,
 ) -> (u32, Vec<(usize, usize, u32, u8)>) {
+    // The four stars are created once, before the loop (ichi_bns.c
+    // 4663-4682): a ride that turned an acidic =O into an O(-) does
+    // not make that oxygen a start of the next ride — its membership
+    // and flows are the network's, fixed at creation.
+    let plus = plus_group(context);
+    let h_star = hard_h_star(context);
+    // The two (-) groups: CreateCGroupInBnStruct admits the
+    // members at charge 0 or -1 — the acidic C=O / N-O classes
+    // on one star, everything else of the NP/OS classes on the
+    // other (AA_HARD_MSK_NEG strips the CO and NO bits).
+    let mut minus_co: Vec<(usize, bool)> = Vec::new();
+    let mut minus_other: Vec<(usize, bool)> = Vec::new();
+    for atom in 0..context.element.len() {
+        let (typ, mask) = atom_charge_type(context, atom);
+        let charged = match context.charge[atom] {
+            0 => false,
+            -1 => true,
+            _ => continue,
+        };
+        if typ & (att::ACIDIC_CO | att::NO) != 0 && mask & (atbit::CO | atbit::NO2) != 0 {
+            minus_co.push((atom, charged));
+        }
+        if typ & PR_HARD_TYP_H != 0
+            && mask & ((PR_HARD_MSK_NP | PR_HARD_MSK_OS) & !(atbit::CO | atbit::NO2)) != 0
+        {
+            minus_other.push((atom, charged));
+        }
+    }
+    if minus_co.is_empty() || minus_other.is_empty() {
+        return (0, Vec::new());
+    }
+    let (mut net, stars) = crate::canonical::bns::build_haa(&crate::canonical::bns::HaaSpec {
+        bonds: skeleton_flows(context),
+        max_flow: skeleton_caps(context),
+        plus,
+        minus_co,
+        minus_other,
+        h_star,
+        acidic: acidic_atoms(context),
+    });
     let mut moved = 0;
     let mut all_moved: Vec<(usize, usize, u32, u8)> = Vec::new();
     while (moved as i64) < quota {
-        let plus = plus_group(context);
-        let h_star = hard_h_star(context);
-        // The two (-) groups: CreateCGroupInBnStruct admits the
-        // members at charge 0 or -1 — the acidic C=O / N-O classes
-        // on one star, everything else of the NP/OS classes on the
-        // other (AA_HARD_MSK_NEG strips the CO and NO bits).
-        let mut minus_co: Vec<(usize, bool)> = Vec::new();
-        let mut minus_other: Vec<(usize, bool)> = Vec::new();
-        for atom in 0..context.element.len() {
-            let (typ, mask) = atom_charge_type(context, atom);
-            let charged = match context.charge[atom] {
-                0 => false,
-                -1 => true,
-                _ => continue,
-            };
-            if typ & (att::ACIDIC_CO | att::NO) != 0 && mask & (atbit::CO | atbit::NO2) != 0 {
-                minus_co.push((atom, charged));
-            }
-            if typ & PR_HARD_TYP_H != 0
-                && mask & ((PR_HARD_MSK_NP | PR_HARD_MSK_OS) & !(atbit::CO | atbit::NO2)) != 0
-            {
-                minus_other.push((atom, charged));
-            }
-        }
-        if minus_co.is_empty() || minus_other.is_empty() {
-            break;
-        }
-        let (net, stars) = crate::canonical::bns::build_haa(&crate::canonical::bns::HaaSpec {
-            bonds: skeleton_flows(context),
-            max_flow: skeleton_caps(context),
-            plus,
-            minus_co,
-            minus_other,
-            h_star,
-            acidic: acidic_atoms(context),
-        });
-        let ride = crate::canonical::bns::star_ride(&net, stars.minus_other, stars.minus_co);
+        let ride = crate::canonical::bns::star_ride(&mut net, stars.minus_other, stars.minus_co);
         if std::env::var_os("INCHI_TRACE_PROTON").is_some() {
             eprintln!(
                 "HAA round={moved} route={} tg={:?} cg={:?} bonds={:?}",
@@ -1538,22 +1568,21 @@ pub(crate) fn hard_removal_stars(context: &ProtonContext) -> (Vec<bool>, Vec<boo
     (donors, acids)
 }
 
-/// The REM_PROTON route test over a fresh network for this pass: one
-/// t-group star over the H-donor heteroatoms, one over the acidic
-/// =O/N-O oxygens, both as the reference builds them for the hard
-/// removal (AR_HARD classes, neutral-valence gate, member-edge
-/// capacity raises). The donor proton must ride the skeleton from its
-/// star onto the acidic star for the removal to be viable. The named
-/// holder/acceptor only select the two stars; the search's own result
-/// (the moved bonds, the donor-star and acid-star member deltas) says
-/// which member's hydrogen left and which acid received it.
-pub(crate) fn rem_proton_route(
+/// The REM_PROTON ride network for the hard removal pass: one t-group
+/// star over the H-donor heteroatoms, one over the acidic =O/N-O
+/// oxygens, both as the reference builds them (AR_HARD classes,
+/// neutral-valence gate, member-edge capacity raises) — created ONCE
+/// before the pass loops (HardRemoveAcidicProtons, ichi_bns.c
+/// 4478-4481), the rides then running on it in place. The donor
+/// proton must ride the skeleton from its star onto the acidic star
+/// for the removal to be viable; each ride's own result (the moved
+/// bonds, the donor-star and acid-star member deltas) says which
+/// member's hydrogen left and which acid received it.
+pub(crate) fn build_acid_route_network(
     context: &ProtonContext,
     donors: &[bool],
     acids: &[bool],
-    holder: usize,
-    acceptor: usize,
-) -> crate::canonical::bns::AcidRoute {
+) -> crate::canonical::bns::Network {
     let n = context.element.len();
     let mut bond_adjacency: Vec<Vec<(usize, i32, bool)>> = vec![Vec::new(); n];
     let mut single_like: Vec<Vec<bool>> = vec![Vec::new(); n];
@@ -1590,7 +1619,7 @@ pub(crate) fn rem_proton_route(
     let donor: Vec<bool> = (0..n)
         .map(|atom| donors[atom] && context.h[atom] > 0)
         .collect();
-    let net = crate::canonical::bns::Network::build(&crate::canonical::bns::Build {
+    crate::canonical::bns::Network::build(&crate::canonical::bns::Build {
         bond_adjacency: &bond_adjacency,
         max_flow: &max_flow,
         group_of: &group_of,
@@ -1599,8 +1628,7 @@ pub(crate) fn rem_proton_route(
         c_point_of: &[None; 0],
         c_charged: &[false; 0],
         c_point_bond_raise: false,
-    });
-    crate::canonical::bns::rem_proton_route_moved(&net, holder, acceptor)
+    })
 }
 
 /// The hard acidic-proton removal (TECHMAN 5.2b): up to `quota`
@@ -1618,21 +1646,24 @@ fn hard_remove_acidic_protons(
     context: &mut ProtonContext,
     quota: i64,
 ) -> (u32, Vec<(usize, usize, u32, u8)>) {
+    // Both stars are created once, before the loop (ichi_bns.c
+    // 4478-4493): the memberships never re-read the changed state.
+    let (donors, acids) = hard_removal_stars(context);
+    // The two stars: any hydrogen-carrying donor names the one,
+    // any acid names the other — one search between them is the
+    // reference's single bExistsAltPath per pass.
+    let Some(holder) = (0..context.h.len()).find(|&atom| donors[atom] && context.h[atom] > 0)
+    else {
+        return (0, Vec::new());
+    };
+    let Some(acceptor) = (0..acids.len()).find(|&atom| acids[atom]) else {
+        return (0, Vec::new());
+    };
+    let mut net = build_acid_route_network(context, &donors, &acids);
     let mut moved = 0;
     let mut all_moved: Vec<(usize, usize, u32, u8)> = Vec::new();
     while (moved as i64) < quota {
-        let (donors, acids) = hard_removal_stars(context);
-        // The two stars: any hydrogen-carrying donor names the one,
-        // any acid names the other — one search between them is the
-        // reference's single bExistsAltPath per pass.
-        let Some(holder) = (0..context.h.len()).find(|&atom| donors[atom] && context.h[atom] > 0)
-        else {
-            break;
-        };
-        let Some(acceptor) = (0..acids.len()).find(|&atom| acids[atom]) else {
-            break;
-        };
-        let route = rem_proton_route(context, &donors, &acids, holder, acceptor);
+        let route = crate::canonical::bns::rem_proton_route_moved(&mut net, holder, acceptor);
         if !route.route {
             break;
         }

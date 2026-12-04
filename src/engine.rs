@@ -1120,7 +1120,8 @@ fn rem_proton_route_for(structure: &Structure, holder: usize, acceptor: usize) -
     let mut context = crate::canonical::protons::ProtonContext::new(structure);
     context.load_forbidden(structure);
     let (donors, acids) = crate::canonical::protons::hard_removal_stars(&context);
-    crate::canonical::protons::rem_proton_route(&context, &donors, &acids, holder, acceptor).route
+    let mut net = crate::canonical::protons::build_acid_route_network(&context, &donors, &acids);
+    crate::canonical::bns::rem_proton_route_moved(&mut net, holder, acceptor).route
 }
 
 /// The multi-component layer and aux-field join semantics: identical

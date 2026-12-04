@@ -3,9 +3,11 @@
 //! deltas read `{rank}{±delta}` against the element's standard mass
 //! (`i1+2` for 18O, `i1-2` for 125I). Isotopic H rides its carrier's
 //! rank — `{rank}{T<n>}{D<n>}` per carrier (`i1D3,2D`), T before D,
-//! counts omitted when 1 — except on a heteroatom carried by no
-//! carbon (water, ammonia: the exchangeable/mobile class), where the
-//! aggregate form `i/hD2` replaces per-carrier entries.
+//! counts omitted when 1 — except on an exchangeable site (the
+//! reference's MakeIsotopicHGroup candidate scan: a tautomeric
+//! endpoint, a heteroatom whose H may donate — an amine's, an aniline's,
+//! a pyrrole's, a thiol's, water's — where the aggregate form
+//! `i/hD2` replaces per-carrier entries; an alcohol's O-D stays fixed).
 
 use crate::error::Result;
 use crate::graph::Structure;
@@ -29,6 +31,7 @@ impl LayerEmitter for IsotopeLayer {
 
     fn emit(&self, structure: &Structure) -> Result<Option<String>> {
         standardization::ensure_typable_charges(structure)?;
+        let exchangeable = exchangeable_sites(structure);
         let mut entries: Vec<(u32, String)> = Vec::new();
         let mut mobile_d = 0u32;
         let mut mobile_t = 0u32;
@@ -38,7 +41,7 @@ impl LayerEmitter for IsotopeLayer {
             }
         }
         for (carrier, (d, t)) in &structure.isotopic_h {
-            if mobile_carrier(structure, *carrier) {
+            if exchangeable[*carrier] {
                 mobile_d += d;
                 mobile_t += t;
             } else {
@@ -94,8 +97,9 @@ impl LayerEmitter for IsotopeLayer {
 /// relative order.
 pub fn isotope_informed_ranks(structure: &Structure) -> Vec<u32> {
     let ranks = crate::layers::hydrogen::canonical_ranks_for(structure);
+    let exchangeable = exchangeable_sites(structure);
     let marks: Vec<Option<(i32, u32, u32)>> = (0..structure.atoms.len())
-        .map(|index| mark_of(structure, index))
+        .map(|index| mark_of(structure, index, &exchangeable))
         .collect();
     if marks.iter().all(Option::is_none) {
         return ranks;
@@ -141,16 +145,28 @@ pub fn isotope_informed_ranks(structure: &Structure) -> Vec<u32> {
 }
 
 /// The atom's isotopic mark: `Some((mass delta, T, D))` for a heavy
-/// isotope or a fixed isotopic-H carrier, `None` for a plain atom.
-fn mark_of(structure: &Structure, index: usize) -> Option<(i32, u32, u32)> {
+/// isotope or a fixed isotopic-H carrier, `None` for a plain atom —
+/// and the H counts of an exchangeable carrier read zero (the
+/// reference's `make_iso_sort_key(iso_atw_diff, 0, 0, 0)` on a
+/// tautomeric or isotopic-H-point atom, ichican2.c 5954-5966: its
+/// isotopic hydrogen is the mobile group's, not a fixed load). An
+/// explicit standard-mass isotope stays marked at delta 0: the
+/// reference encodes it as iso_atw_diff +1 (`atw += diff - 1`), a
+/// nonzero key that ranks the atom first in its class.
+fn mark_of(structure: &Structure, index: usize, exchangeable: &[bool]) -> Option<(i32, u32, u32)> {
     let atom = &structure.atoms[index];
-    let delta = if atom.isotope != 0 && atom.element != "H" {
+    let explicit = atom.isotope != 0 && atom.element != "H";
+    let delta = if explicit {
         atom.isotope as i32 - standard_mass(&atom.element)?
     } else {
         0
     };
-    let (d, t) = structure.isotopic_h.get(&index).copied().unwrap_or((0, 0));
-    if delta == 0 && d == 0 && t == 0 {
+    let (d, t) = if exchangeable[index] {
+        (0, 0)
+    } else {
+        structure.isotopic_h.get(&index).copied().unwrap_or((0, 0))
+    };
+    if !explicit && d == 0 && t == 0 {
         return None;
     }
     Some((delta, t, d))
@@ -159,9 +175,21 @@ fn mark_of(structure: &Structure, index: usize) -> Option<(i32, u32, u32)> {
 /// The atom's isotopic mark: `Some((mass delta, T, D))` for a heavy
 /// isotope or a fixed isotopic-H carrier, `None` for a plain atom.
 pub fn isotopic_marks(structure: &Structure) -> Vec<Option<(i32, u32, u32)>> {
+    let exchangeable = exchangeable_sites(structure);
     (0..structure.atoms.len())
-        .map(|index| mark_of(structure, index))
+        .map(|index| mark_of(structure, index, &exchangeable))
         .collect()
+}
+
+/// Per atom, whether its isotopic hydrogen reads as exchangeable (the
+/// `/i/h` sub-layer rather than a per-carrier entry). A structure
+/// carrying no isotopic hydrogen has nothing to decide.
+fn exchangeable_sites(structure: &Structure) -> Vec<bool> {
+    if structure.isotopic_h.is_empty() {
+        return vec![false; structure.atoms.len()];
+    }
+    let counts = standardization::adjusted_hydrogens(structure);
+    crate::canonical::tautomer::exchangeable_h_sites(structure, &counts)
 }
 
 /// Whether the aux speaks the `/I:/E:m` isotopic echo: an isotopic
@@ -224,21 +252,6 @@ fn h_entry(t: u32, d: u32) -> String {
         }
     }
     entry
-}
-
-fn mobile_carrier(structure: &Structure, carrier: usize) -> bool {
-    let atom = &structure.atoms[carrier];
-    matches!(atom.element.as_str(), "O" | "S" | "Se" | "Te" | "N")
-        && !structure.bonds.iter().any(|&(from, to, _)| {
-            let other = if from == carrier {
-                to
-            } else if to == carrier {
-                from
-            } else {
-                return false;
-            };
-            structure.atoms[other].element == "C"
-        })
 }
 
 /// The element's standard (lowest-mass stable) isotope.
