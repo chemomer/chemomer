@@ -1586,6 +1586,7 @@ fn perceived_stereo(structure: &Structure) -> Vec<(char, String)> {
         structure,
         &counts,
         &ranks,
+        &ligand_symmetry,
         crate::canonical::stereo::Emission::default(),
     );
     out.extend(crate::canonical::stereo::segments(

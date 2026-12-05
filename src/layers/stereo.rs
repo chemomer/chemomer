@@ -224,7 +224,9 @@ impl LayerEmitter for BLayer {
         let (adjacency, invariants) = canonical::graph_of(structure);
         let mask = canonical::tautomer::endpoint_mask(structure, &counts);
         let groups = canonical::main_canon_groups(structure, &counts);
-        let ranks = canonical::canonical_ranks(
+        // The symmetry classes ride along: ligand identity on a
+        // double-bond end reads them, the /b numbers read the ranks.
+        let (ranks, symmetry) = canonical::canonical_ranks_and_symmetry(
             &adjacency,
             &invariants,
             &canonical::tautomer::without_mobile_h(&counts, &mask),
@@ -236,7 +238,7 @@ impl LayerEmitter for BLayer {
             allow_at_pseudo: self.options.stereo_at_zz,
         };
         Ok(
-            canonical::bond_stereo::segments(structure, &counts, &ranks, emission)
+            canonical::bond_stereo::segments(structure, &counts, &ranks, &symmetry, emission)
                 .into_iter()
                 .next()
                 .map(|(_, segment)| segment),

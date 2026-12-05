@@ -96,7 +96,9 @@ impl Matching {
                 if base[v] == base[to] || self.matched[v] == to {
                     continue;
                 }
-                if to == root || (self.matched[to] != usize::MAX && used[self.matched[to]]) {
+                if to == root
+                    || (self.matched[to] != usize::MAX && parent[self.matched[to]] != usize::MAX)
+                {
                     let curbase = Self::lca(&self.matched, &parent, &base, v, to);
                     for slot in blossom.iter_mut() {
                         *slot = usize::MAX;
@@ -165,6 +167,15 @@ impl Matching {
     pub fn pairs(&self) -> usize {
         self.matched.iter().filter(|&&m| m != usize::MAX).count() / 2
     }
+
+    /// The vertex matched with `vertex` after a search; `None` when it
+    /// stayed free.
+    pub fn partner(&self, vertex: usize) -> Option<usize> {
+        match self.matched[vertex] {
+            usize::MAX => None,
+            other => Some(other),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -214,6 +225,38 @@ mod tests {
         assert!(m.augment_from(d));
         assert_eq!(m.pairs(), 3);
         let _ = a;
+    }
+
+    #[test]
+    fn a_blossom_contraction_is_the_only_route_to_the_fourth_pair() {
+        // Root 0 reaches the free 7 only through the odd cycle 0-1-3-4-2-0:
+        // the even 3 and 4 meet, and the way out rides vertex 1.
+        let mut m = Matching::new(8);
+        m.add_edge(0, 1);
+        m.add_edge(0, 2);
+        m.add_edge(1, 3);
+        m.add_edge(2, 4);
+        m.add_edge(3, 4);
+        m.add_edge(1, 5);
+        m.add_edge(5, 6);
+        m.add_edge(6, 7);
+        assert_eq!(m.maximum(), 4);
+        assert_eq!(m.partner(7), Some(6));
+        assert_eq!(m.partner(0).is_some(), true);
+    }
+
+    #[test]
+    fn an_odd_vertex_next_to_an_even_one_is_no_blossom() {
+        // 1 and 2 are odd tree vertices on both sides of the root 0.
+        let mut m = Matching::new(7);
+        m.add_edge(0, 1);
+        m.add_edge(0, 2);
+        m.add_edge(1, 3);
+        m.add_edge(2, 4);
+        m.add_edge(3, 5);
+        m.add_edge(4, 6);
+        m.add_edge(1, 2);
+        assert_eq!(m.maximum(), 3);
     }
 
     #[test]

@@ -1904,6 +1904,107 @@ fn alternation_round(context: &Context, state: &mut Registration) -> bool {
 
 // ─── The mark_alt alternation typing (the stereo mark gate's state) ──
 
+/// The reference's `BnsAdjustFlowBondsRad` for input "aromatic" bonds
+/// (ichi_bns.c): before the alternation tests the network carries a
+/// Kekulé flow — every aromatic atom's unsatisfied valence (its π
+/// demand: one for an atom inside the ring system besides what its
+/// plain double bonds already carry) is met through augmenting paths,
+/// and the settled orders are written back into the deck. The tests
+/// then read a ring flip as FEASIBLE (the ring bonds type ALTERN) and
+/// an exocyclic single bond's as infeasible (it stays SINGLE, and no
+/// radical gap switches the no-stereo typing on). Without this step
+/// the deck inverts: styrene's ring reads single and its aryl bond
+/// alternation-typed, and every Ar–CH=X stereo-bond end dies in the
+/// walk on a wrong-typed neighbor. The assignment here is the perfect
+/// matching over the aromatic subgraph at those demands; a system
+/// that admits none (a radical ring, a non-unit demand) keeps its
+/// single-like input, and the tests observe the gap as before.
+fn kekulize_aromatic_input(structure: &Structure, orders: &mut [u32]) {
+    let n = structure.atoms.len();
+    let mut aromatic = vec![0u32; n];
+    let mut valence = vec![0i32; n];
+    let mut neighbors = vec![0i32; n];
+    let mut carried = vec![0i32; n];
+    for (bond, &(from, to, _)) in structure.bonds.iter().enumerate() {
+        neighbors[from] += 1;
+        neighbors[to] += 1;
+        let unit = match orders[bond] {
+            1..=3 => orders[bond] as i32,
+            _ => 0, // an alternating input bond builds as single
+        };
+        valence[from] += unit;
+        valence[to] += unit;
+        if orders[bond] > 3 {
+            aromatic[from] += 1;
+            aromatic[to] += 1;
+        } else {
+            // The π a plain double or triple bond already carries.
+            let pi = match orders[bond] {
+                2 => 1,
+                3 => 2,
+                _ => 0,
+            };
+            carried[from] += pi;
+            carried[to] += pi;
+        }
+    }
+    if aromatic.iter().all(|&count| count == 0) {
+        return;
+    }
+    // The same slack the deck's atom capacities carry: one for an atom
+    // with a lone aromatic bond, k + 1 for k of them.
+    let demand: Vec<i32> = (0..n)
+        .map(|atom| {
+            let slack = match aromatic[atom] {
+                0 => 0,
+                1 => 1,
+                k => k as i32 + 1,
+            };
+            valence[atom] + slack - neighbors[atom] - carried[atom]
+        })
+        .collect();
+    // Only unit demands ride the matching: an atom that wants two or
+    // none is out of it (the reference's paths may still serve the
+    // former; the deck then keeps its input for that system).
+    if demand.iter().any(|&want| !(0..=1).contains(&want)) {
+        return;
+    }
+    let vertex_of: Vec<Option<usize>> = demand
+        .iter()
+        .scan(0usize, |next, &want| {
+            Some(if want == 1 {
+                let vertex = *next;
+                *next += 1;
+                Some(vertex)
+            } else {
+                None
+            })
+        })
+        .collect();
+    let vertices = vertex_of.iter().flatten().count();
+    let mut matching = super::blossom::Matching::new(vertices);
+    for (bond, &(from, to, _)) in structure.bonds.iter().enumerate() {
+        if orders[bond] <= 3 {
+            continue;
+        }
+        if let (Some(left), Some(right)) = (vertex_of[from], vertex_of[to]) {
+            matching.add_edge(left, right);
+        }
+    }
+    if 2 * matching.maximum() != vertices {
+        return; // no Kekulé assignment: the ring keeps its input
+    }
+    for (bond, &(from, to, _)) in structure.bonds.iter().enumerate() {
+        if orders[bond] <= 3 {
+            continue;
+        }
+        orders[bond] = match (vertex_of[from], vertex_of[to]) {
+            (Some(left), Some(right)) if matching.partner(left) == Some(right) => 2,
+            _ => 1,
+        };
+    }
+}
+
 /// The bond types (the reference's `bond_type & BOND_TYPE_MASK` low
 /// nibble) `mark_alt_bonds_and_taut_groups` leaves normalized, as the
 /// stereo mark gate (`set_stereo_bonds_parity` through
@@ -1934,7 +2035,8 @@ pub(crate) fn mark_alt_bond_types(structure: &Structure, hydrogens: &[u32]) -> V
     // reference's at[] at mark_alt entry, its chem_bonds_valence
     // included) — the promotion's N≡C raises that atom's valence slack
     // exactly as the oracle's does.
-    let orders = super::bns::ion_pair_promoted_orders(structure, hydrogens);
+    let mut orders = super::bns::ion_pair_promoted_orders(structure, hydrogens);
+    kekulize_aromatic_input(structure, &mut orders);
     let mut bond_valence = vec![0i32; n];
     for (bond, &(from, to, _)) in structure.bonds.iter().enumerate() {
         let unit = match orders[bond] {
@@ -2023,18 +2125,39 @@ pub(crate) fn mark_alt_bond_types(structure: &Structure, hydrogens: &[u32]) -> V
         for &(neigh, _) in &context.neighbors[atom] {
             // The reference tests each bond once, from its smaller
             // atom (`neigh < iat: continue`).
-            if neigh <= atom || !context.allowed_edge(atom, neigh) {
+            if neigh <= atom {
                 continue;
             }
             let Some(&bond) = context.bond_index.get(&(atom, neigh)) else {
                 continue;
             };
+            if !context.allowed_edge(atom, neigh) {
+                if std::env::var_os("INCHI_TRACE_BNS").is_some() {
+                    eprintln!(
+                        "MABTSTATE {atom}-{neigh} bond={bond} forbidden-edge ord={} type={}",
+                        orders[bond], types[bond]
+                    );
+                }
+                continue;
+            }
             let Some(iedge) = net.edge_between(atom, neigh) else {
+                if std::env::var_os("INCHI_TRACE_BNS").is_some() {
+                    eprintln!(
+                        "MABTSTATE {atom}-{neigh} bond={bond} no-edge ord={} type={}",
+                        orders[bond], types[bond]
+                    );
+                }
                 continue;
             };
             let cur = net.cur_flow(iedge);
             let cap = net.edge_cap(iedge);
             let mut min = net.min_flow_2_check(iedge);
+            if std::env::var_os("INCHI_TRACE_BNS").is_some() {
+                eprintln!(
+                    "MABTSTATE {atom}-{neigh} bond={bond} ord={} cur={cur} cap={cap} min={min} gap={gap} ns={b_test_non_stereo} type={} mark={}",
+                    orders[bond], types[bond], marks[bond]
+                );
+            }
             if min == cap {
                 if cap != 0 && b_test_non_stereo {
                     min = (cap - gap).max(0);

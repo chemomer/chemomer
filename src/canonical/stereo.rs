@@ -623,8 +623,9 @@ fn bond_descriptor_gate(structure: &Structure, counts: &[u32], a: usize, b: usiz
 }
 
 /// The shortest cycle through the bond; `true` when it is smaller
-/// than 8 (the bond_stereo module's `in_small_ring`, kept local so
-/// the descriptor perception never depends on the /b emitter).
+/// than 8 (the reference's `is_bond_in_Nmax_memb_ring` at
+/// MIN_SB_RING_SIZE; the stereo-bond walk gates the /b candidates
+/// through it, and the descriptor perception reads it directly).
 pub(crate) fn in_small_ring_stereo(structure: &Structure, a: usize, b: usize) -> bool {
     use std::collections::VecDeque;
     let adjacency = |atom: usize| -> Vec<usize> {
