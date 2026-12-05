@@ -96,14 +96,13 @@ pub(crate) fn parity(ligands: &[(f64, f64)], lifts: &[Lift]) -> Verdict {
     let two_d = wedged == num_z && num_z != 0;
 
     let (mut rmax, mut rmin) = (0.0f64, 0.0f64);
-    for slot in 0..count {
-        let length = len3(coord[slot]);
+    for (slot, vector) in coord.iter_mut().enumerate().take(count) {
+        let length = len3(*vector);
         if length < MIN_BOND_LEN {
             return Verdict::Undefined;
         }
-        let vector = coord[slot];
         let inverse = 1.0 / length;
-        coord[slot] = [
+        *vector = [
             vector[0] * inverse,
             vector[1] * inverse,
             vector[2] * inverse,
@@ -312,8 +311,9 @@ fn triple_and_edge_sine(v: &[[f64; 3]; 3], appends: bool) -> (f64, f64) {
 /// (`bFix2DstereoBorderCase` on): the `T2D_*` flag set over the lifted
 /// ligands, `None` on the reference's −1 (a program error, read as
 /// undefined). The appended hydrogen takes no part.
+#[allow(clippy::needless_range_loop)]
 fn ambiguity(coord: &[[f64; 3]; 4], appends: bool) -> Option<u8> {
-    const ONE_PI: f64 = 3.14159265358979323846;
+    const ONE_PI: f64 = std::f64::consts::PI;
     let two_pi = 2.0 * ONE_PI;
     let angle_and_pi_max_diff = 2.0 * 1.0f64.atan2(7.0f64.sqrt());
     let count = if appends { 3 } else { 4 };
@@ -390,7 +390,6 @@ fn ambiguity(coord: &[[f64; 3]; 4], appends: bool) -> Option<u8> {
     // The border cases (the default run's fix): a bond sharing the
     // Up run's edge angle swaps in to enlarge the run — first right
     // after the run, then right before it.
-    let mut order = order;
     if count - len_up >= 2 {
         for step in 1..count - len_up {
             let next2 = (first_up + len_up + step) % count;
