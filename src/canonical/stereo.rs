@@ -236,12 +236,10 @@ fn center_parity(
             wedges
                 .iter()
                 .find(|&&(bond, _)| structure.bonds[bond].1 == neighbor)
-                .map_or(Lift::Plane, |&(_, down)| {
-                    if down == Some(1) {
-                        Lift::Down
-                    } else {
-                        Lift::Up
-                    }
+                .map_or(Lift::Plane, |&(_, down)| match down {
+                    None => Lift::Either,
+                    Some(1) => Lift::Down,
+                    Some(_) => Lift::Up,
                 }),
         );
     }
@@ -308,6 +306,10 @@ pub(crate) fn drawn_parity(
     Some(u32::from(triple < 0.0) ^ 1)
 }
 
+/// The wedge codes per centre: `(centre atom, [(bond index, direction)])`
+/// with `Some(1)` = dash, `Some(0)` = up and `None` the wiggly code 4.
+type CentreWedges = Vec<(usize, Vec<(usize, Option<u32>)>)>;
+
 /// The wedge codes grouped by the atom they point FROM (the code's
 /// first atom), both levels ascending: per bond its index and the
 /// direction (`Some(1)` = dash, `Some(0)` = up, `None` = the wiggly
@@ -316,7 +318,7 @@ pub(crate) fn drawn_parity(
 /// reference's moved state carries the captured stereo on BOTH
 /// endpoint slots with one sign, and the pointed-edge perception reads
 /// only non-negative slots — the parity is lost outright.
-fn center_wedges(structure: &Structure) -> Vec<(usize, Vec<(usize, Option<u32>)>)> {
+fn center_wedges(structure: &Structure) -> CentreWedges {
     let mut grouped: std::collections::BTreeMap<usize, Vec<(usize, Option<u32>)>> =
         Default::default();
     for (&bond_index, &code) in &structure.stereo_bonds {
