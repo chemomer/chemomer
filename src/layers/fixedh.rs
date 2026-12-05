@@ -237,6 +237,7 @@ impl FixedHLayer {
             structure,
             &counts,
             &self.fixed.ranks,
+            &ligand_symmetry,
             emission,
         );
         segments.extend(crate::canonical::stereo::segments(

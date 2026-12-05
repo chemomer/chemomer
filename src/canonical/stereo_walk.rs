@@ -62,7 +62,6 @@ pub(crate) fn undf_bond_marks(
     ranks: &[u32],
     classes: &[u32],
 ) -> Vec<(usize, usize)> {
-    use super::tautomer::endpoint_valence;
     // The UNDF-only shape: the reference computes the parity from the
     // drawn geometry, and zero coordinates leave every mark undefined.
     // Any drawn coordinate means the geometry path — out of scope.
@@ -73,6 +72,22 @@ pub(crate) fn undf_bond_marks(
     {
         return Vec::new();
     }
+    stereo_bond_marks(structure, counts, ranks, classes)
+}
+
+/// The stereo-bond candidacy itself — coordinate-independent (the
+/// same walk decides which double bonds the reference's
+/// `set_stereo_bonds_parity` visits; only the parity read depends on
+/// the geometry). The `/b` layer's laid path gates its double bonds
+/// through it: an end outside the window, a tautomeric alternation
+/// bond, a charge point or a pruned symmetric end never speaks.
+pub(crate) fn stereo_bond_marks(
+    structure: &Structure,
+    counts: &[u32],
+    ranks: &[u32],
+    classes: &[u32],
+) -> Vec<(usize, usize)> {
+    use super::tautomer::endpoint_valence;
     let types = super::tautomer::mark_alt_bond_types(structure, counts);
     let c_point = super::tautomer::settled_c_points(structure, counts);
     let ring = super::tautomer::ring_systems(structure);
@@ -204,6 +219,12 @@ pub(crate) fn undf_bond_marks(
         )
     };
     let mut out = Vec::new();
+    let trace = std::env::var_os("INCHI_TRACE_BNS").is_some();
+    let reject = |at_1: usize, at_2: usize, why: &str| {
+        if trace {
+            eprintln!("SBREJECT at1={} at2={} {why}", at_1 + 1, at_2 + 1);
+        }
+    };
     for at_1 in 0..structure.atoms.len() {
         if !in_window(at_1) || !can_have_sb(at_1) || c_point[at_1].is_some() {
             continue;
@@ -294,6 +315,7 @@ pub(crate) fn undf_bond_marks(
                 continue;
             }
             if !in_window(at_2) {
+                reject(at_1, at_2, "window");
                 continue;
             }
             // The opposite end's neighborhood.
@@ -328,19 +350,28 @@ pub(crate) fn undf_bond_marks(
                 }
             }
             if num_wrong_2 > 1 || (num_wrong_2 > 0 && degree(at_2) <= 2) {
+                reject(at_1, at_2, "wrong-type at the opposite end");
                 continue;
             }
             if i32::from(num_alt_2 > 0) + i32::from(num_2s_2 > 0) != 1 || !found_back {
+                reject(
+                    at_1,
+                    at_2,
+                    &format!("opposite alt={num_alt_2} double={num_2s_2} found_back={found_back}"),
+                );
                 continue;
             }
             if c_point[at_2].is_some() {
+                reject(at_1, at_2, "charge point at the opposite end");
                 continue;
             }
             if num_2s_2 > 2 {
+                reject(at_1, at_2, "more than two doubles at the opposite end");
                 continue;
             }
             let (tn1, tn2) = (type_n(at_1), type_n(at_2));
             if tn1 | tn2 == 3 && ((tn1 == 2 && !is_oxide(at_1)) || (tn2 == 2 && !is_oxide(at_2))) {
+                reject(at_1, at_2, "the N(V) oxide pair");
                 continue;
             }
             if num_2s_2 == 2 {
@@ -355,6 +386,7 @@ pub(crate) fn undf_bond_marks(
                     && endpoint_valence(&record.element) == Some(3)
                     && (tn2 == 0 || is_oxide(at_2));
                 if !nv {
+                    reject(at_1, at_2, "two doubles at the opposite end");
                     continue;
                 }
             }
@@ -371,6 +403,14 @@ pub(crate) fn undf_bond_marks(
             || i32::from(num_alt_1 > 0) + i32::from(num_2s_1 > 0) != 1
             || candidates.is_empty()
         {
+            reject(
+                at_1,
+                at_1,
+                &format!(
+                    "this end: abort={abort} chains={num_chains} wrong={num_wrong_1} alt={num_alt_1} double={num_2s_1} candidates={}",
+                    candidates.len()
+                ),
+            );
             continue;
         }
         if chain_length > 0 && (candidates.len() != 1 || num_alt_1 > 0 || chain_length > 2) {
