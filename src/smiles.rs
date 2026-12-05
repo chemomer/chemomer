@@ -633,9 +633,9 @@ fn synthesize_stereo(
                 let radians = angles[slot].to_radians();
                 scratch.positions[neighbor] = (cx + radians.cos(), radians.sin());
             }
-            canonical::stereo::atom_parity(&scratch, &neighbors, wedge_index, 1)
+            canonical::stereo::drawn_parity(&scratch, &neighbors, wedge_index, 1)
         };
-        let actual_bit = canonical::stereo::atom_parity(structure, &neighbors, wedge_index, 1);
+        let actual_bit = canonical::stereo::drawn_parity(structure, &neighbors, wedge_index, 1);
         let deviates = canonical_tri.zip(actual_bit).is_some_and(|(a, b)| a != b);
         // The semantic-order delta: the @/@@ marks are defined over
         // the SMILES semantic ligand order (previous atom, ring

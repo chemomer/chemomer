@@ -1678,6 +1678,7 @@ fn synthesize_stereo(
     // double-bond line, so a single reflection per mismatched bond
     // suffices; a ligand shared between two targets would be caught
     // by the final verification.
+    let mut bond_ends: Vec<(usize, usize)> = Vec::new();
     for target in bond_targets {
         let canonical = (target.high as u32 + 1, target.low as u32 + 1);
         let (Some(&high), Some(&low)) = (atom_of.get(&canonical.0), atom_of.get(&canonical.1))
@@ -1695,6 +1696,7 @@ fn synthesize_stereo(
                 canonical.0, canonical.1
             ));
         };
+        bond_ends.push((high, low));
         if target.mark == '?' || target.mark == 'u' {
             // The crossed serialization of an unknown parity: the
             // "either" code reads back as `?` in the perception.
@@ -1723,6 +1725,36 @@ fn synthesize_stereo(
         .position(|center| center.mark == '-' || center.mark == '+');
     let mut used_bonds: std::collections::BTreeSet<usize> =
         structure.stereo_bonds.keys().copied().collect();
+    // Geometry a center's re-spread leaves alone: the /b targets' ends
+    // and their ligands (the fitted signs read those directions), every
+    // stereocenter, and whatever an earlier center's spread placed.
+    let neighbors_of = |structure: &Structure, atom: usize| -> Vec<usize> {
+        structure
+            .bonds
+            .iter()
+            .filter_map(|&(from, to, _)| {
+                if from == atom {
+                    Some(to)
+                } else if to == atom {
+                    Some(from)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    };
+    let mut locked: std::collections::BTreeSet<usize> = Default::default();
+    for &(high, low) in &bond_ends {
+        for end in [high, low] {
+            locked.insert(end);
+            locked.extend(neighbors_of(structure, end));
+        }
+    }
+    for center in centers {
+        if let Some(&atom) = atom_of.get(&(center.atom as u32 + 1)) {
+            locked.insert(atom);
+        }
+    }
     for (index, center) in centers.iter().enumerate() {
         let Some(&atom) = atom_of.get(&(center.atom as u32 + 1)) else {
             return err(format!(
@@ -1730,19 +1762,33 @@ fn synthesize_stereo(
                 center.atom + 1
             ));
         };
-        let Some(bond_index) =
+        let heavy: Vec<usize> = neighbors_of(structure, atom)
+            .into_iter()
+            .filter(|&ligand| structure.atoms[ligand].element != "H")
+            .collect();
+        let Some(bond_index) = heavy.iter().position(|&ligand| {
             structure
                 .bonds
                 .iter()
                 .enumerate()
-                .position(|(position, &(from, to, _))| {
-                    !used_bonds.contains(&position)
-                    && (from == atom || to == atom)
-                    // The lifted ligand must be a heavy atom: the
-                    // reconstruction carries no explicit H to wedge.
-                    && structure.atoms[if from == atom { to } else { from }].element != "H"
+                .any(|(position, &(from, to, _))| {
+                    !used_bonds.contains(&position) && (from == atom && to == ligand || to == atom && from == ligand)
                 })
-        else {
+                // A ligand the re-spread may move carries the wedge.
+                && !locked.contains(&ligand)
+        }).map(|slot| heavy[slot]).and_then(|ligand| {
+            structure.bonds.iter().enumerate().position(|(position, &(from, to, _))| {
+                !used_bonds.contains(&position) && (from == atom && to == ligand || to == atom && from == ligand)
+            })
+        }).or_else(|| {
+            // The lifted ligand must be a heavy atom: the
+            // reconstruction carries no explicit H to wedge.
+            structure.bonds.iter().enumerate().position(|(position, &(from, to, _))| {
+                !used_bonds.contains(&position)
+                    && (from == atom || to == atom)
+                    && structure.atoms[if from == atom { to } else { from }].element != "H"
+            })
+        }) else {
             return err(format!(
                 "{CONTEXT}: no free heavy bond to wedge for center {}",
                 center.atom + 1
@@ -1760,28 +1806,39 @@ fn synthesize_stereo(
             continue;
         }
         let binding_m = first_defined == Some(index) && inversion.is_some();
-        let mut fitted = false;
-        for &code in &[1u8, 6u8] {
-            structure.stereo_bonds.insert(bond_index, code);
-            let perceived = perceived_stereo(structure);
-            let mark_ok =
-                perceived
-                    .iter()
-                    .find(|(kind, _)| *kind == 't')
-                    .is_some_and(|(_, text)| {
-                        center_mark_of(text, center.atom + 1) == Some(center.mark)
-                    });
-            let m_ok = !binding_m
-                || perceived
-                    .iter()
-                    .find(|(kind, _)| *kind == 'm')
-                    .is_some_and(|(_, text)| *text == format!("m{}", inversion.expect("checked")));
-            if mark_ok && m_ok {
-                fitted = true;
+        let mut fitted = fit_wedge(structure, bond_index, center, binding_m, inversion);
+        // The parabola layout may leave a center's in-plane ligands
+        // nearly parallel — a drawing no reader resolves. Spread the
+        // free ligands around the center on well-separated directions
+        // and fit again; a ligand no spread may move keeps its place.
+        let movable: Vec<usize> = heavy
+            .iter()
+            .copied()
+            .filter(|ligand| !locked.contains(ligand))
+            .collect();
+        for variant in 0..2 {
+            if fitted || movable.is_empty() {
                 break;
             }
+            let (cx, cy) = structure.positions[atom];
+            for (slot, &ligand) in heavy.iter().enumerate() {
+                if !movable.contains(&ligand) {
+                    continue;
+                }
+                let angles: &[f64] = match (heavy.len(), variant) {
+                    (3, 0) => &[90.0, 210.0, 330.0],
+                    (3, _) => &[30.0, 150.0, 270.0],
+                    (_, 0) => &[45.0, 135.0, 225.0, 315.0],
+                    (_, _) => &[0.0, 90.0, 180.0, 270.0],
+                };
+                let angle = angles[slot].to_radians();
+                structure.positions[ligand] = (cx + angle.cos(), cy + angle.sin());
+            }
+            fitted = fit_wedge(structure, bond_index, center, binding_m, inversion);
         }
-        if !fitted {
+        if fitted {
+            locked.extend(movable);
+        } else {
             return err(format!(
                 "{CONTEXT}: no wedge direction realizes the parity of center {}",
                 center.atom + 1
@@ -1821,6 +1878,37 @@ fn synthesize_stereo(
         ));
     }
     Ok(())
+}
+
+/// Fits one center's wedge direction against the perception: tries
+/// both codes on `bond_index`, keeping the first whose perceived mark
+/// equals the target (and, for the first defined center, whose /m digit
+/// equals the identifier's). The first defined center's own mark is
+/// normalized `-` either way, so for it the binding constraint is /m.
+fn fit_wedge(
+    structure: &mut Structure,
+    bond_index: usize,
+    center: &StereoCenter,
+    binding_m: bool,
+    inversion: Option<u32>,
+) -> bool {
+    for &code in &[1u8, 6u8] {
+        structure.stereo_bonds.insert(bond_index, code);
+        let perceived = perceived_stereo(structure);
+        let mark_ok = perceived
+            .iter()
+            .find(|(kind, _)| *kind == 't')
+            .is_some_and(|(_, text)| center_mark_of(text, center.atom + 1) == Some(center.mark));
+        let m_ok = !binding_m
+            || perceived
+                .iter()
+                .find(|(kind, _)| *kind == 'm')
+                .is_some_and(|(_, text)| *text == format!("m{}", inversion.expect("checked")));
+        if mark_ok && m_ok {
+            return true;
+        }
+    }
+    false
 }
 
 /// A perceived /t text's mark for one center (`t12-,13+` → mark of
@@ -2200,8 +2288,11 @@ fn augment(
 /// into the carrier's count and isotope map identically.
 pub fn structure_to_molfile(structure: &Structure) -> String {
     // Isotopic hydrogens leave the carrier's rendered count and come
-    // back as explicit D/T atoms (isotope mass 2/3).
-    let mut plain_h: Vec<u32> = structure.atoms.iter().map(|atom| atom.h_count).collect();
+    // back as explicit D/T atoms (isotope mass 2/3). The counts read
+    // through the same derivation the engine applies (`hydrogens`): a
+    // structure that came from a parse carries them in the valence
+    // code, not in `h_count`.
+    let mut plain_h: Vec<u32> = structure.hydrogens();
     let mut deuterium_atoms: Vec<(usize, u16)> = Vec::new();
     for (&carrier, &(d, t)) in &structure.isotopic_h {
         plain_h[carrier] = plain_h[carrier].saturating_sub(d + t);
@@ -2227,21 +2318,53 @@ pub fn structure_to_molfile(structure: &Structure) -> String {
             (12.0, 12.0, 0.0)
         }
     };
+    // The bond-order sums the valence codes build on: both the
+    // reference's reader and this one skip the V2000 H-count column
+    // (MOL_FMT_QUERY is absent in the release build), so the valence
+    // code is what carries an atom's hydrogen count — code = bond
+    // order sum + H. An aromatic (kind 4) bond has no fixed order to
+    // pin, so its atoms stay uncoded for the reader's valence rules.
+    let mut bond_sum: Vec<i32> = vec![0; na];
+    let mut codeable: Vec<bool> = vec![true; na];
+    for &(from, to, kind) in &structure.bonds {
+        match kind {
+            1..=3 => {
+                bond_sum[from] += kind as i32;
+                bond_sum[to] += kind as i32;
+            }
+            _ => {
+                codeable[from] = false;
+                codeable[to] = false;
+            }
+        }
+    }
+    let valence_code = |index: usize, plain: u32| -> i32 {
+        let total = bond_sum[index] + plain as i32;
+        if codeable[index] && (1..=14).contains(&total) {
+            total
+        } else {
+            0
+        }
+    };
     let mut out = String::from("reverse\n  chemomer-reverse\n\n");
-    out.push_str(&format!("{:3}{:3}  0  0  0  0  0  0  0999 V2000\n", na, nb));
+    out.push_str(&format!(
+        "{:3}{:3}  0  0  0  0  0  0  0  0999 V2000\n",
+        na, nb
+    ));
     for (index, (atom, &plain)) in structure.atoms.iter().zip(&plain_h).enumerate() {
-        let code = if plain > 0 { plain + 1 } else { 0 };
+        let code = valence_code(index, plain);
         let (x, y, z) = coordinate(index);
         out.push_str(&format!(
-            "{:10.4}{:10.4}{:10.4} {:<3} 0  0  {:>2}  0  0  0  0  0  0  0  0\n",
+            "{:10.4}{:10.4}{:10.4} {:<3} 0  0  0  0  0{:>3}  0  0  0  0  0  0\n",
             x, y, z, atom.element, code
         ));
     }
     for position in 0..deuterium_atoms.len() {
         let (x, y, z) = coordinate(structure.atoms.len() + position);
+        let code = valence_code(structure.atoms.len() + position, 0);
         out.push_str(&format!(
-            "{:10.4}{:10.4}{:10.4} {:<3} 0  0  {:>2}  0  0  0  0  0  0  0  0\n",
-            x, y, z, "H", 0
+            "{:10.4}{:10.4}{:10.4} {:<3} 0  0  0  0  0{:>3}  0  0  0  0  0  0\n",
+            x, y, z, "H", code
         ));
     }
     for (index, &(from, to, kind)) in structure.bonds.iter().enumerate() {
