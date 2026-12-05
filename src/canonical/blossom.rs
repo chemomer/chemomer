@@ -242,7 +242,7 @@ mod tests {
         m.add_edge(6, 7);
         assert_eq!(m.maximum(), 4);
         assert_eq!(m.partner(7), Some(6));
-        assert_eq!(m.partner(0).is_some(), true);
+        assert!(m.partner(0).is_some());
     }
 
     #[test]
