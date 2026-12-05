@@ -29,6 +29,7 @@ pub mod stereo;
 pub(crate) mod stereo_walk;
 mod table;
 pub mod tautomer;
+pub(crate) mod tetra_geometry;
 
 pub use emit::connection_segment;
 pub use partition::Partition;

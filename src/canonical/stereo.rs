@@ -3,15 +3,14 @@
 //! source read, never compiled or called). Input contract: a wedge
 //! (1) or dash (6) bond-stereo code whose FIRST atom is the
 //! stereocenter — the gem writer's shape; the atom-parity field is
-//! ignored for 2D input, and degenerate coordinates void wedges. A
-//! wiggly bond (code 4) marks its center UNKNOWN — the parity the
-//! standard reads `?` and the SLUUD option reads `u`.
+//! ignored for 2D input, and degenerate coordinates void wedges. The
+//! geometry itself is [`super::tetra_geometry`]'s letter port: a
+//! wedge's wide end is inert, three ligands read with the implicit
+//! hydrogen, four read their drawn directions. A wiggly bond (code 4)
+//! marks its center UNKNOWN — the parity the standard reads `?` and
+//! the SLUUD option reads `u`.
 //!
-//! Per center: the heavy ligands in neighbor order are lifted to 3D
-//! (the wedge carries z = ± its drawn length), the implicit hydrogen
-//! closes the tetrahedron at −(sum), and the parity is the sign of
-//! the triple product of ligands 1, 2, H viewed from ligand 0,
-//! inverted once for the appended H, composed with the
+//! Per center: the parity the geometry read composes with the
 //! input→canonical ligand permutation and one global convention
 //! constant. Emission: the first defined center's `/t` char is
 //! normalized `-`, other defined centers show `p_i ⊕ p_first`
@@ -21,6 +20,7 @@
 //! `/m` `/s`. A group with no defined parity at all drops unless the
 //! SUU option keeps it (then the bare `/t` prints, no `/m` `/s`).
 
+use super::tetra_geometry::{self, Lift, Verdict};
 use crate::graph::Structure;
 
 /// The emission knobs the generation options map onto: whether a
@@ -97,8 +97,10 @@ pub fn segments(
     ligand_symmetry: &[u32],
     emission: Emission,
 ) -> Vec<(char, String)> {
-    let wedged = wedged_centers(structure);
-    let defined_exists = wedged.iter().any(|&(_, _, down)| down.is_some());
+    let wedged = center_wedges(structure);
+    let defined_exists = wedged
+        .iter()
+        .any(|(_, wedges)| wedges.iter().any(|(_, down)| down.is_some()));
     if !defined_exists && !emission.keep_undefined {
         return Vec::new();
     }
@@ -109,22 +111,22 @@ pub fn segments(
         ligand_symmetry,
         emission.allow_at_pseudo,
     );
-    for &(atom, bond_index, down) in &wedged {
-        if let Some(center) = centers.iter_mut().find(|c| c.atom == atom) {
-            let Some(down) = down else {
-                // The wiggly bond: UNKNOWN parity, no geometry read.
-                center.unknown = true;
-                continue;
-            };
-            // Heavy ligands in the reference's neighbor order, the
-            // implicit H appended last — the list the atom parity is
-            // defined over.
-            let ligands = center.heavy_by_neighbor_order();
-            let Some(bit) = atom_parity(structure, &ligands, bond_index, down) else {
-                continue;
-            };
-            let perm = permutation_parity(center.permutation_sequence(ranks));
-            center.parity = Some(bit ^ perm ^ PARITY_CONSTANT);
+    for center in &mut centers {
+        let Some((_, wedges)) = wedged.iter().find(|(atom, _)| *atom == center.atom) else {
+            continue;
+        };
+        if wedges.iter().any(|&(_, down)| down.is_none()) {
+            // The wiggly bond: UNKNOWN parity, no geometry read.
+            center.unknown = true;
+            continue;
+        }
+        match center_parity(structure, center, wedges) {
+            Some(Verdict::Parity(value)) => {
+                let perm = permutation_parity(center.permutation_sequence(ranks));
+                center.parity = Some((2 - value) ^ perm ^ PARITY_CONSTANT);
+            }
+            Some(Verdict::Unknown) => center.unknown = true,
+            _ => {} // undefined: the candidate keeps no parity
         }
     }
     let Some(first) = centers.iter().find(|c| c.parity.is_some()) else {
@@ -212,15 +214,50 @@ fn inversions(sequence: &[usize]) -> usize {
     }
     count
 }
-/// The reference's atom parity (ichister.c `set_stereo_atom_parity`):
-/// the heavy ligands in neighbor[] order are lifted to 3D — the wedge
-/// bond carries z = ± its drawn length, in-plane neighbors z = 0 — and
-/// each is normalized; the implicit hydrogen closes the tetrahedron at
-/// −(sum of the three); with the origin moved to ligand 0, the parity
-/// is the sign of the triple product of ligands 1, 2, and the H
-/// (negative = odd), inverted once because the H was appended last.
-/// `None` for degenerate geometry.
-pub(crate) fn atom_parity(
+/// The reference's atom parity for one wedge-carrying center
+/// (ichister.c `set_stereo_atom_parity` over the flat drawing, ported
+/// in [`super::tetra_geometry`]): the heavy ligands' offsets in
+/// neighbor[] order, each with the lift its bond reads at the center —
+/// a wedge the center points FROM lifts its ligand, a wedge pointing
+/// AT the center is inert. `None` when a ligand has no position (a 0D
+/// structure carries no drawing to read).
+fn center_parity(
+    structure: &Structure,
+    center: &Center,
+    wedges: &[(usize, Option<u32>)],
+) -> Option<Verdict> {
+    let (cx, cy) = structure.positions.get(center.atom).copied()?;
+    let mut ligands = Vec::with_capacity(center.neighbors.len());
+    let mut lifts = Vec::with_capacity(center.neighbors.len());
+    for &neighbor in &center.neighbors {
+        let (x, y) = structure.positions.get(neighbor).copied()?;
+        ligands.push((x - cx, y - cy));
+        lifts.push(
+            wedges
+                .iter()
+                .find(|&&(bond, _)| structure.bonds[bond].1 == neighbor)
+                .map_or(Lift::Plane, |&(_, down)| {
+                    if down == Some(1) {
+                        Lift::Down
+                    } else {
+                        Lift::Up
+                    }
+                }),
+        );
+    }
+    Some(tetra_geometry::parity(&ligands, &lifts))
+}
+
+/// The SMILES layout synthesis's geometric comparator, in the fitted
+/// form its hand constants were calibrated against (chemomer#159): the
+/// three heavy ligands in neighbor[] order lifted with the wedge bond
+/// carrying z = ± its drawn length, the implicit hydrogen at −(sum),
+/// the parity the sign of the triple product of ligands 1, 2, H viewed
+/// from ligand 0, inverted once for the appended H. The synthesis only
+/// ever asks it to compare two drawings of one marked centre — a
+/// deviation detector, not the perception, which is
+/// [`super::tetra_geometry`]. `None` for degenerate geometry.
+pub(crate) fn drawn_parity(
     structure: &Structure,
     ligands: &[usize],
     wedge_bond: usize,
@@ -270,16 +307,18 @@ pub(crate) fn atom_parity(
     // Negative triple = odd; then the appended-H inversion (3 − parity).
     Some(u32::from(triple < 0.0) ^ 1)
 }
-/// Atoms the wedge codes point FROM (the code's first atom), with the
-/// bond index and the direction (`Some(1)` = dash, `Some(0)` = up,
-/// `None` = the wiggly code 4 — the UNKNOWN parity mark). A
-/// frame-shift-moved code ([`crate::graph::STEREO_MOVED_INERT`]) never
-/// defines a center: the reference's moved state carries the captured
-/// stereo on BOTH endpoint slots with one sign, and the pointed-edge
-/// perception reads only non-negative slots — the parity is lost
-/// outright.
-fn wedged_centers(structure: &Structure) -> Vec<(usize, usize, Option<u32>)> {
-    let mut out = Vec::new();
+
+/// The wedge codes grouped by the atom they point FROM (the code's
+/// first atom), both levels ascending: per bond its index and the
+/// direction (`Some(1)` = dash, `Some(0)` = up, `None` = the wiggly
+/// code 4 — the UNKNOWN parity mark). A frame-shift-moved code
+/// ([`crate::graph::STEREO_MOVED_INERT`]) never defines a center: the
+/// reference's moved state carries the captured stereo on BOTH
+/// endpoint slots with one sign, and the pointed-edge perception reads
+/// only non-negative slots — the parity is lost outright.
+fn center_wedges(structure: &Structure) -> Vec<(usize, Vec<(usize, Option<u32>)>)> {
+    let mut grouped: std::collections::BTreeMap<usize, Vec<(usize, Option<u32>)>> =
+        Default::default();
     for (&bond_index, &code) in &structure.stereo_bonds {
         let Some(&(from, _, _)) = structure.bonds.get(bond_index) else {
             continue;
@@ -293,10 +332,9 @@ fn wedged_centers(structure: &Structure) -> Vec<(usize, usize, Option<u32>)> {
         if crate::graph::is_moved_stereo(code) {
             continue;
         }
-        out.push((from, bond_index, down));
+        grouped.entry(from).or_default().push((bond_index, down));
     }
-    out.sort();
-    out
+    grouped.into_iter().collect()
 }
 
 /// The wedge-defined centers with their geometry parity bit and heavy
@@ -330,28 +368,27 @@ pub fn center_inputs(
     allow_at_pseudo: bool,
     double_bond_descriptors: bool,
 ) -> Vec<(usize, Vec<usize>, u32)> {
-    let wedged = wedged_centers(structure);
+    let wedged = center_wedges(structure);
+    let all = candidates(
+        structure,
+        hydrogens,
+        ranks,
+        ligand_symmetry,
+        allow_at_pseudo,
+    );
     let mut out = Vec::new();
-    for &(atom, bond_index, down) in &wedged {
-        let Some(down) = down else {
+    for (atom, wedges) in &wedged {
+        if wedges.iter().any(|&(_, down)| down.is_none()) {
             continue;
-        };
-        let Some(center) = candidates(
-            structure,
-            hydrogens,
-            ranks,
-            ligand_symmetry,
-            allow_at_pseudo,
-        )
-        .into_iter()
-        .find(|c| c.atom == atom) else {
+        }
+        let Some(center) = all.iter().find(|c| c.atom == *atom) else {
             continue;
         };
         let ligands = center.heavy_by_neighbor_order();
-        let Some(bit) = atom_parity(structure, &ligands, bond_index, down) else {
+        let Some(Verdict::Parity(value)) = center_parity(structure, center, wedges) else {
             continue;
         };
-        out.push((atom, ligands, bit));
+        out.push((*atom, ligands, 2 - value));
     }
     if double_bond_descriptors {
         // The parity atoms the prune's paths may reach: the wedge
