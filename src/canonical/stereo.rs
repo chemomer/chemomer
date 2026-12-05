@@ -39,6 +39,7 @@ pub struct Emission {
 }
 
 /// One center's derived state.
+#[derive(Debug, Clone)]
 struct Center {
     atom: usize,
     /// Heavy-neighbor atom indices in input order (atom-index order).
@@ -47,6 +48,10 @@ struct Center {
     /// A wiggly bond (code 4) points at this center: UNKNOWN parity,
     /// labelled `u` under SLUUD and `?` otherwise.
     unknown: bool,
+    /// The equivalent ligands are told apart only by an ill-defined
+    /// parity: the reference sets the center UNDEFINED even where a
+    /// wedge drew it.
+    dependent: bool,
 }
 
 impl Center {
@@ -104,9 +109,10 @@ pub fn segments(
     if !defined_exists && !emission.keep_undefined {
         return Vec::new();
     }
-    let mut centers = candidates(
+    let potential = potential_centers(structure, hydrogens, ligand_symmetry);
+    let mut centers = resolved_centers(
         structure,
-        hydrogens,
+        &potential,
         ranks,
         ligand_symmetry,
         emission.allow_at_pseudo,
@@ -118,6 +124,9 @@ pub fn segments(
         if wedges.iter().any(|&(_, down)| down.is_none()) {
             // The wiggly bond: UNKNOWN parity, no geometry read.
             center.unknown = true;
+            continue;
+        }
+        if center.dependent {
             continue;
         }
         match center_parity(structure, center, wedges) {
@@ -370,28 +379,103 @@ pub fn center_inputs(
     allow_at_pseudo: bool,
     double_bond_descriptors: bool,
 ) -> Vec<(usize, Vec<usize>, u32)> {
+    // The provisional rows: every wedge-defined potential center. A
+    // wedge on a center with two constitutionally equivalent ligands
+    // still enters — the informed ranking tells those ligands apart
+    // through the other defined parities, and the stereo-aware filter
+    // (`resolved_centers`) decides whether the center survives.
     let wedged = center_wedges(structure);
-    let all = candidates(
-        structure,
-        hydrogens,
-        ranks,
-        ligand_symmetry,
-        allow_at_pseudo,
-    );
+    let potential = potential_centers(structure, hydrogens, ligand_symmetry);
     let mut out = Vec::new();
     for (atom, wedges) in &wedged {
         if wedges.iter().any(|&(_, down)| down.is_none()) {
             continue;
         }
-        let Some(center) = all.iter().find(|c| c.atom == *atom) else {
+        if !allow_at_pseudo && structure.pseudo_adjacent(*atom) {
             continue;
-        };
-        let ligands = center.heavy_by_neighbor_order();
-        let Some(Verdict::Parity(value)) = center_parity(structure, center, wedges) else {
+        }
+        if !potential.contains(atom) {
             continue;
-        };
-        out.push((*atom, ligands, 2 - value));
+        }
+        if let Some(row) = defined_row(structure, *atom, wedges) {
+            out.push(row);
+        }
     }
+    finish_rows(
+        structure,
+        hydrogens,
+        ranks,
+        ligand_symmetry,
+        out,
+        double_bond_descriptors,
+    )
+}
+
+/// One wedge-defined center's stereo row: the heavy ligands in
+/// neighbor order with the geometry bit (`2 − parity`, the encoding
+/// `terminal_rows` composes with the ligand permutation).
+fn defined_row(
+    structure: &Structure,
+    atom: usize,
+    wedges: &[(usize, Option<u32>)],
+) -> Option<(usize, Vec<usize>, u32)> {
+    let center = Center {
+        atom,
+        neighbors: neighbors_in_bond_order(structure, atom),
+        parity: None,
+        unknown: false,
+        dependent: false,
+    };
+    let ligands = center.heavy_by_neighbor_order();
+    let Verdict::Parity(value) = center_parity(structure, &center, wedges)? else {
+        return None;
+    };
+    Some((atom, ligands, 2 - value))
+}
+
+/// The rows the stereo-aware filter keeps: the wedge-defined centers
+/// among `resolved`, plus the double-bond descriptors.
+fn resolved_rows(
+    structure: &Structure,
+    hydrogens: &[u32],
+    ranks: &[u32],
+    ligand_symmetry: &[u32],
+    resolved: &[Center],
+    wedged: &CentreWedges,
+    double_bond_descriptors: bool,
+) -> Vec<(usize, Vec<usize>, u32)> {
+    let mut out = Vec::new();
+    for center in resolved {
+        let Some((_, wedges)) = wedged.iter().find(|(atom, _)| *atom == center.atom) else {
+            continue;
+        };
+        if wedges.iter().any(|&(_, down)| down.is_none()) {
+            continue;
+        }
+        if let Some(row) = defined_row(structure, center.atom, wedges) {
+            out.push(row);
+        }
+    }
+    finish_rows(
+        structure,
+        hydrogens,
+        ranks,
+        ligand_symmetry,
+        out,
+        double_bond_descriptors,
+    )
+}
+
+/// The double-bond descriptors join the center rows, the whole sorted
+/// by the canonical rank (the CT's stereo sections speak that order).
+fn finish_rows(
+    structure: &Structure,
+    hydrogens: &[u32],
+    ranks: &[u32],
+    ligand_symmetry: &[u32],
+    mut out: Vec<(usize, Vec<usize>, u32)>,
+    double_bond_descriptors: bool,
+) -> Vec<(usize, Vec<usize>, u32)> {
     if double_bond_descriptors {
         // The parity atoms the prune's paths may reach: the wedge
         // centers already in the list.
@@ -811,6 +895,7 @@ pub(crate) fn informed_verdict(
         let groups = crate::canonical::main_canon_groups(structure, counts);
         crate::canonical::canonical_ranks_and_symmetry(&adjacency, &invariants, counts, &groups).1
     };
+    let potential = potential_centers(structure, counts, &ligand_symmetry);
     let centers = center_inputs(
         structure,
         counts,
@@ -834,7 +919,37 @@ pub(crate) fn informed_verdict(
             crate::canonical::main_canon_groups(structure, counts),
         )
     };
-    let (ranks, symmetry, (main_pairs, inv_pairs, sign)) =
+    let wedged = center_wedges(structure);
+    let resolved = resolved_centers(
+        structure,
+        &potential,
+        ranks,
+        &ligand_symmetry,
+        allow_at_pseudo,
+    );
+    // A paired center's parity is relative to the numbering of its two
+    // equivalent ligands: inverting it is absorbed by swapping them,
+    // so the inversion verdict is the ABSOLUTE centers' alone (the
+    // ring cis/trans cases print /t with no /m /s; a wedge-defined
+    // absolute center elsewhere still speaks).
+    let absolute: Vec<usize> = resolved
+        .iter()
+        .filter(|center| ligands_distinct(center, &ligand_symmetry))
+        .map(|center| center.atom)
+        .collect();
+    let centers = resolved_rows(
+        structure,
+        counts,
+        ranks,
+        &ligand_symmetry,
+        &resolved,
+        &wedged,
+        double_bond_descriptors,
+    );
+    if centers.is_empty() {
+        return None;
+    }
+    let (verdict_ranks, verdict_symmetry, (main_pairs, inv_pairs, sign)) =
         crate::canonical::canonical_ranks_and_symmetry_stereo(
             &adjacency,
             &invariants,
@@ -842,9 +957,41 @@ pub(crate) fn informed_verdict(
             &groups,
             &centers,
         );
+    let (main_pairs, inv_pairs, sign) = if absolute.len() == resolved.len() {
+        (main_pairs, inv_pairs, sign)
+    } else {
+        // The absolute centers' own verdict.
+        let absolute: Vec<Center> = resolved
+            .iter()
+            .filter(|center| absolute.contains(&center.atom))
+            .cloned()
+            .collect();
+        let rows = resolved_rows(
+            structure,
+            counts,
+            ranks,
+            &ligand_symmetry,
+            &absolute,
+            &wedged,
+            double_bond_descriptors,
+        );
+        if rows.iter().all(|(_, ligands, _)| ligands.len() == 1) {
+            // No absolute tetrahedral center: relative stereo only.
+            (Vec::new(), Vec::new(), 0)
+        } else {
+            crate::canonical::canonical_ranks_and_symmetry_stereo(
+                &adjacency,
+                &invariants,
+                &hydrogens,
+                &groups,
+                &rows,
+            )
+            .2
+        }
+    };
     Some(StereoVerdict {
-        ranks,
-        symmetry,
+        ranks: verdict_ranks,
+        symmetry: verdict_symmetry,
         main_pairs,
         inv_pairs,
         sign,
@@ -937,17 +1084,228 @@ pub fn terminal_rows(centers: &[(usize, Vec<usize>, u32)], ranks: &[u32], flip: 
     out
 }
 
-/// Every candidate center: three heavy neighbors plus one implicit H,
-/// or four heavy neighbors, with all ligand ranks distinct.
-fn candidates(
+/// The heavy neighbours of `atom` in bond order — the reference's
+/// neighbor[] order (mol2atom.c pushes both ends of every bond as
+/// read), the order the atom parity is defined over.
+fn neighbors_in_bond_order(structure: &Structure, atom: usize) -> Vec<usize> {
+    structure
+        .bonds
+        .iter()
+        .filter_map(|&(from, to, _)| {
+            if from == atom {
+                Some(to)
+            } else if to == atom {
+                Some(from)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// The tetrahedral atoms that may carry a parity at all — the
+/// reference's `UnmarkNonStereo` over atoms (ichicans.c), iterated to
+/// its fixed point. Every valence-compatible center (three heavy
+/// neighbors and one implicit H, or four heavy neighbors) starts
+/// potential; a constitutional class loses it when a member carries a
+/// class of two or more constitutionally equivalent neighbors NONE of
+/// which reaches another potential atom along a path avoiding the
+/// center — unless those neighbors share a ring system, the case the
+/// stereo-aware filter ([`resolved_centers`]) decides instead. The
+/// reference judges with every parity-bearing atom present, undefined
+/// and unknown included (a plain carbon opposite a wedged one keeps
+/// the wedged center's ring paths distinguishable), and so does this.
+pub(crate) fn potential_centers(
     structure: &Structure,
     hydrogens: &[u32],
+    ligand_symmetry: &[u32],
+) -> Vec<usize> {
+    let n = structure.atoms.len();
+    let mut neighbors: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for &(from, to, _) in &structure.bonds {
+        neighbors[from].push(to);
+        neighbors[to].push(from);
+    }
+    let mut potential: Vec<bool> = hydrogens
+        .iter()
+        .enumerate()
+        .map(|(atom, &hydrogen_count)| {
+            let heavy = neighbors[atom].len();
+            (hydrogen_count == 1 && heavy == 3) || (hydrogen_count == 0 && heavy == 4)
+        })
+        .collect();
+    let systems = crate::canonical::tautomer::ring_systems(structure);
+    let mut classes: std::collections::BTreeMap<u32, Vec<usize>> = Default::default();
+    for (atom, &class) in ligand_symmetry.iter().enumerate() {
+        classes.entry(class).or_default().push(atom);
+    }
+    // find_atoms_with_parity: from `current`, never stepping back
+    // through `previous`, is a potential atom reached?
+    fn reaches_potential(
+        current: usize,
+        previous: usize,
+        potential: &[bool],
+        neighbors: &[Vec<usize>],
+        visited: &mut [bool],
+    ) -> bool {
+        if visited[current] {
+            return false;
+        }
+        if potential[current] {
+            return true;
+        }
+        visited[current] = true;
+        neighbors[current].iter().any(|&next| {
+            next != previous && reaches_potential(next, current, potential, neighbors, visited)
+        })
+    }
+    loop {
+        let mut removed = false;
+        for members in classes.values() {
+            if !members.iter().any(|&member| potential[member]) {
+                continue;
+            }
+            let center = members[0];
+            let mut ordered = neighbors[center].clone();
+            ordered.sort_by_key(|&ligand| ligand_symmetry[ligand]);
+            // The last class walked decides unless an earlier one
+            // already showed no route — the reference's break.
+            let (mut reachable, mut ring_mates) = (-1i32, 0usize);
+            let mut index = 0;
+            while index < ordered.len() {
+                let mut end = index + 1;
+                while end < ordered.len()
+                    && ligand_symmetry[ordered[end]] == ligand_symmetry[ordered[index]]
+                {
+                    end += 1;
+                }
+                let count = end - index;
+                if count > 1 {
+                    let group = &ordered[index..end];
+                    let mut found = 0;
+                    for &member in group {
+                        let mut visited = vec![false; n];
+                        visited[center] = true;
+                        if reaches_potential(member, center, &potential, &neighbors, &mut visited) {
+                            found += 1;
+                        }
+                    }
+                    ring_mates = group[1..]
+                        .iter()
+                        .filter(|&&member| systems.system[member] == systems.system[group[0]])
+                        .count();
+                    reachable = found;
+                    if found == 0 && ring_mates == 0 {
+                        break;
+                    }
+                }
+                index = end;
+            }
+            if reachable == 0 && ring_mates == 0 {
+                for &member in members {
+                    potential[member] = false;
+                }
+                removed = true;
+            }
+        }
+        if !removed {
+            break;
+        }
+    }
+    (0..n).filter(|&atom| potential[atom]).collect()
+}
+
+/// The tetrahedral centers the reference's stereo validation keeps
+/// (`UnmarkNonStereo`'s ring pass and
+/// `RemoveCalculatedNonStereoCenterParities`' path comparison,
+/// ichimap2.c, in its standard mode). A potential center whose
+/// ligands are pairwise constitutionally distinct is a center — the
+/// long-standing rule. A center with a class of equivalent ligands
+/// survives through its branches:
+///
+/// * **Ring branches** (the pair shares a ring system, the case
+///   `potential_centers` leaves open): the two paths around the ring
+///   are walked in lockstep and the center drops only when they meet
+///   no other stereo row — a far stereo atom (defined or `?`) read
+///   from both sides changes the numbering parity there, which is not
+///   an automorphism. So the center survives iff each branch reaches
+///   another potential center: the 1,4-disubstituted ring, the decalin
+///   junction, the one-wedged ring whose plain carbon stays `?`. The
+///   spiro atom's branches meet only CH2 and it drops.
+/// * **Chain branches**: the comparison reads the stereo rows each
+///   branch traverses; equal well-defined parities on both sides make
+///   the branches identical (the center drops — the C2-symmetric
+///   same-handed pair), an ill-defined parity on either path marks
+///   the center `?`, and different parities keep it.
+///
+/// `dependent` marks the centers that survive only through an
+/// ill-defined parity.
+fn resolved_centers(
+    structure: &Structure,
+    potential: &[usize],
     ranks: &[u32],
     ligand_symmetry: &[u32],
     allow_at_pseudo: bool,
 ) -> Vec<Center> {
+    let n = structure.atoms.len();
+    let systems = crate::canonical::tautomer::ring_systems(structure);
+    let defined: Vec<usize> = center_wedges(structure)
+        .into_iter()
+        .filter(|(_, wedges)| wedges.iter().all(|&(_, down)| down.is_some()))
+        .map(|(atom, _)| atom)
+        .collect();
+    // The canonical parity bit a wedge-defined center speaks.
+    let parity_bit = |atom: usize| -> Option<u32> {
+        let wedges = &center_wedges(structure)
+            .into_iter()
+            .find(|(center, _)| *center == atom)?
+            .1;
+        let center = Center {
+            atom,
+            neighbors: neighbors_in_bond_order(structure, atom),
+            parity: None,
+            unknown: false,
+            dependent: false,
+        };
+        let Verdict::Parity(value) = center_parity(structure, &center, wedges)? else {
+            return None;
+        };
+        Some((2 - value) ^ permutation_parity(center.permutation_sequence(ranks)) ^ PARITY_CONSTANT)
+    };
+    // The potential atoms a path from `ligand` — never back through
+    // the center — reaches, with their parity bits (None = ill-defined).
+    let branch_rows = |ligand: usize, center: usize| -> Vec<(usize, Option<u32>)> {
+        let mut visited = vec![false; n];
+        visited[center] = true;
+        let mut stack = vec![ligand];
+        let mut rows = Vec::new();
+        while let Some(current) = stack.pop() {
+            if visited[current] {
+                continue;
+            }
+            visited[current] = true;
+            if potential.contains(&current) {
+                rows.push((
+                    current,
+                    if defined.contains(&current) {
+                        parity_bit(current)
+                    } else {
+                        None
+                    },
+                ));
+            }
+            for &(from, to, _) in &structure.bonds {
+                if from == current {
+                    stack.push(to);
+                } else if to == current {
+                    stack.push(from);
+                }
+            }
+        }
+        rows
+    };
     let mut out = Vec::new();
-    for (atom, &hydrogen_count) in hydrogens.iter().enumerate() {
+    for &atom in potential {
         // The SAtZZ gate (ichister.c:1380-1393): no stereo at centers
         // directly bonded to a pseudoatom, unless the option admits
         // them. The gate runs on the WORKING (frame-shift-edited)
@@ -955,50 +1313,201 @@ fn candidates(
         if !allow_at_pseudo && structure.pseudo_adjacent(atom) {
             continue;
         }
-        let neighbors: Vec<usize> = structure
-            .bonds
+        let neighbors = neighbors_in_bond_order(structure, atom);
+        let mut classes: Vec<u32> = neighbors
             .iter()
-            .filter_map(|&(from, to, _)| {
-                if from == atom {
-                    Some(to)
-                } else if to == atom {
-                    Some(from)
-                } else {
-                    None
-                }
-            })
+            .map(|&ligand| ligand_symmetry[ligand])
             .collect();
-        // Three heavy neighbors plus one implicit hydrogen, or four
-        // heavy neighbors.
-        let tetrahedral = (hydrogen_count == 1 && neighbors.len() == 3)
-            || (hydrogen_count == 0 && neighbors.len() == 4);
-        if !tetrahedral {
-            continue;
+        classes.sort_unstable();
+        classes.dedup();
+        let mut groups: std::collections::BTreeMap<u32, Vec<usize>> = Default::default();
+        for &ligand in &neighbors {
+            groups
+                .entry(ligand_symmetry[ligand])
+                .or_default()
+                .push(ligand);
         }
-        // The four ligands must be DISTINCT — the reference judges
-        // identity by the constitutional equivalence classes (the
-        // nSymmRank the canonicalization's orbits speak), so two
-        // same-orbit ligands void the center (the Si of the Example 04
-        // recording carries two equivalent phenyls; the tert-butyl
-        // carbon three equivalent methyls — neither is a candidate,
-        // not even the undefined `?` kind). Canonical ranks do not
-        // speak identity — symmetric ligands carry different ones.
-        let mut ligands: Vec<u32> = neighbors.iter().map(|&a| ligand_symmetry[a]).collect();
-        ligands.sort_unstable();
-        ligands.dedup();
-        if ligands.len() != neighbors.len() {
-            continue;
+        let mut dependent = false;
+        let mut kept = classes.len() == neighbors.len();
+        for group in groups.values().filter(|group| group.len() > 1) {
+            let ring_pair = systems.system[group[0]] == systems.system[group[1]];
+            let rows: Vec<Vec<(usize, Option<u32>)>> = group
+                .iter()
+                .map(|&ligand| branch_rows(ligand, atom))
+                .collect();
+            if ring_pair {
+                // Survives when the ring paths' transposition reaches
+                // a stereo atom: one it moves, or one whose neighbour
+                // order it reorders (the merge atom read from both
+                // sides). A stereo atom hanging off the merged far side
+                // is fixed with its neighbours and does not count.
+                kept |= group.windows(2).all(|pair| {
+                    ring_transposition_touches(
+                        structure,
+                        potential,
+                        atom,
+                        pair[0],
+                        pair[1],
+                        ligand_symmetry,
+                    )
+                });
+                continue;
+            }
+            // Chain branches: identical rows with every parity defined
+            // drop the center; an ill-defined parity marks it `?`.
+            let mut bits: Vec<Vec<Option<u32>>> = rows
+                .iter()
+                .map(|branch| branch.iter().map(|&(_, bit)| bit).collect())
+                .collect();
+            for branch in &mut bits {
+                branch.sort();
+            }
+            let ill_defined = bits.iter().flatten().any(Option::is_none);
+            let identical = bits.windows(2).all(|pair| pair[0] == pair[1]);
+            if ill_defined {
+                kept = true;
+                dependent = true;
+            } else {
+                kept |= !identical && rows.iter().all(|branch| !branch.is_empty());
+            }
         }
-        out.push(Center {
-            atom,
-            neighbors,
-            parity: None,
-            unknown: false,
-        });
+        if std::env::var_os("PAIRDBG").is_some() {
+            eprintln!(
+                "PAIR at={atom} ligands={neighbors:?} classes={classes:?} kept={kept} dependent={dependent}"
+            );
+        }
+        if kept {
+            out.push(Center {
+                atom,
+                neighbors,
+                parity: None,
+                unknown: false,
+                dependent,
+            });
+        }
     }
     out.sort_by_key(|center| ranks[center.atom]);
     out
 }
+
+/// The reference's lockstep walk from a center's two equivalent ring
+/// branches (`CreateCheckSymmPaths`): the two paths advance through
+/// constitutionally matching atoms until they merge, the transposition
+/// pairing what they traverse. The center survives when a potential
+/// atom is touched by that transposition — moved by it, or fixed with
+/// two of its neighbors exchanged (which changes its neighbor
+/// permutation parity: the numbering no automorphism preserves). A
+/// walk whose sides stop matching is a difference in itself.
+fn ring_transposition_touches(
+    structure: &Structure,
+    potential: &[usize],
+    center: usize,
+    left: usize,
+    right: usize,
+    ligand_symmetry: &[u32],
+) -> bool {
+    let n = structure.atoms.len();
+    let mut tau: Vec<usize> = (0..n).collect();
+    let (mut visited_left, mut visited_right) = (vec![false; n], vec![false; n]);
+    visited_left[center] = true;
+    visited_right[center] = true;
+    let forward = |atom: usize, previous: usize| -> Vec<usize> {
+        let mut next: Vec<(u32, u32, usize)> = structure
+            .bonds
+            .iter()
+            .filter_map(|&(from, to, kind)| {
+                if from == atom && to != previous {
+                    Some((to, kind))
+                } else if to == atom && from != previous {
+                    Some((from, kind))
+                } else {
+                    None
+                }
+            })
+            .map(|(next, kind)| (ligand_symmetry[next], kind, next))
+            .collect();
+        next.sort();
+        next.into_iter().map(|(_, _, next)| next).collect()
+    };
+    let mut walked = true;
+    let mut stack = vec![(left, right, center, center)];
+    while let Some((u1, u2, previous1, previous2)) = stack.pop() {
+        if visited_left[u1] {
+            continue;
+        }
+        visited_left[u1] = true;
+        visited_right[u2] = true;
+        if u1 != u2 {
+            tau[u1] = u2;
+            tau[u2] = u1;
+        }
+        let (next1, next2) = (forward(u1, previous1), forward(u2, previous2));
+        if next1.len() != next2.len()
+            || next1
+                .iter()
+                .zip(&next2)
+                .any(|(&a, &b)| ligand_symmetry[a] != ligand_symmetry[b])
+        {
+            // The sides stop matching: no symmetry identifies them.
+            walked = false;
+            break;
+        }
+        for (&n1, &n2) in next1.iter().zip(&next2) {
+            if !visited_left[n1] {
+                stack.push((n1, n2, u1, u2));
+            }
+        }
+    }
+    if !walked {
+        return true;
+    }
+    // The starting center's own inversion is the premise of the
+    // test, not a difference.
+    potential.iter().any(|&atom| {
+        if atom == center {
+            return false;
+        }
+        if tau[atom] != atom {
+            return true;
+        }
+        // The neighbor list's permutation parity under the transposition.
+        let neighbors = neighbors_in_bond_order(structure, atom);
+        let mut permuted: Vec<usize> = neighbors.iter().map(|&ligand| tau[ligand]).collect();
+        let mut sorted = permuted.clone();
+        sorted.sort_unstable();
+        let mut original = neighbors.clone();
+        original.sort_unstable();
+        if sorted != original {
+            return true;
+        }
+        // The parity of the sequence position map.
+        let sequence: Vec<usize> = permuted
+            .iter()
+            .map(|ligand| {
+                neighbors
+                    .iter()
+                    .position(|&candidate| candidate == *ligand)
+                    .expect("a rearrangement")
+            })
+            .collect();
+        let _ = &mut permuted;
+        inversions(&sequence) % 2 == 1
+    })
+}
+
+/// Whether a center's ligands are pairwise distinct in the
+/// constitutional symmetry (the reference's nSymmRank identity).
+fn ligands_distinct(center: &Center, ligand_symmetry: &[u32]) -> bool {
+    let mut classes: Vec<u32> = center
+        .neighbors
+        .iter()
+        .map(|&ligand| ligand_symmetry[ligand])
+        .collect();
+    classes.sort_unstable();
+    classes.dedup();
+    classes.len() == center.neighbors.len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
