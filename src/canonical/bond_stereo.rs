@@ -18,9 +18,12 @@
 //! agree, − when they differ ([`half_parity`]).
 //! An end with no heavy ligand (=NH: hydrogen and lone pair) is the
 //! reference's UNDEFINED parity, printed `?` beside a defined bond.
-//! Equivalent ligands (one symmetry class) never speak. The segment
-//! lists each pair with the endpoint ranks descending; /b comes
-//! between /p and /t.
+//! Equivalent ligands (one symmetry class) go through the reference's
+//! calculated removal with the centres ([`super::non_stereo`]): a
+//! bond whose two equivalent ligands prove identical loses its parity,
+//! one whose branches a stereo element tells apart keeps it. The
+//! segment lists each pair with the endpoint ranks descending; /b
+//! comes between /p and /t.
 //!
 //! Non-defined members: a crossed/either code (3 or 4) on the double
 //! bond marks UNKNOWN parity — labelled `u` under the SLUUD knob and
@@ -33,32 +36,29 @@
 use super::stereo::Emission;
 use crate::graph::Structure;
 
-/// One ligand of a double-bond end: its symmetry class, its canonical
-/// number (the reference-ligand pick) and, for heavy ligands, its
-/// drawn position.
+/// One ligand of a double-bond end: its canonical number (the
+/// reference-ligand pick) and, for heavy ligands, its drawn position.
 #[derive(Clone, Copy)]
 struct Ligand {
-    class: u32,
     number: u32,
     position: Option<(f64, f64)>,
 }
 
-/// The implicit hydrogen — below every heavy class.
+/// The implicit hydrogen — never a reference attachment.
 const HYDROGEN: Ligand = Ligand {
-    class: 0,
     number: u32::MAX,
     position: None,
 };
 
-/// The lone pair at an end with nothing but its single heavy ligand —
-/// below the hydrogen.
+/// The lone pair at an end with nothing but its single heavy ligand.
 const LONE_PAIR: Ligand = Ligand {
-    class: u32::MAX,
     number: u32::MAX,
     position: None,
 };
 
-/// The derived `/b` segment; empty when no double bond carries stereo.
+/// The derived `/b` segment over the resolved bond table: the centres
+/// and the bonds perceived together through the calculated removal
+/// ([`super::stereo::perceive`]).
 pub fn segments(
     structure: &Structure,
     counts: &[u32],
@@ -66,14 +66,28 @@ pub fn segments(
     symmetry: &[u32],
     emission: Emission,
 ) -> Vec<(char, String)> {
-    let mut defined: Vec<(u32, u32, char)> = Vec::new();
-    let mut unknown: Vec<(u32, u32, char)> = Vec::new();
-    let mut undefined: Vec<(u32, u32)> = Vec::new();
-    // The candidate marks are the reference walk's product — the
-    // element window, the charge-point rejection, the tautomeric
-    // alternation state and the symmetric-end prune all live there
-    // ([`super::stereo_walk::stereo_bond_marks`]). Computed on the
-    // first double bond, never for structures without one.
+    let perception =
+        super::stereo::perceive(structure, counts, ranks, symmetry, emission.allow_at_pseudo);
+    render(structure, ranks, &perception.bonds, emission)
+}
+
+/// The candidate double bonds with their drawn parity states — the
+/// removal passes' bond table. The candidate marks are the reference
+/// walk's product — the element window, the charge-point rejection,
+/// the tautomeric alternation state and the symmetric-end prune all
+/// live in [`super::stereo_walk::stereo_bond_marks`]. A crossed/either
+/// code is UNKNOWN, never geometry; a frame-shift-moved double bond
+/// reads no stereo at all (the reference's both-slots-one-sign state
+/// falls through the pointed-edge z read — its type hits the switch's
+/// default, ZTYPE_NONE); a degenerate drawing is UNDEFINED.
+pub(crate) fn states(
+    structure: &Structure,
+    counts: &[u32],
+    ranks: &[u32],
+    symmetry: &[u32],
+) -> Vec<(usize, Option<super::non_stereo::Parity>)> {
+    use super::non_stereo::Parity;
+    let mut out = Vec::new();
     let mut marks: Option<Vec<(usize, usize)>> = None;
     for (index, &(from, to, kind)) in structure.bonds.iter().enumerate() {
         if kind != 2 {
@@ -90,32 +104,50 @@ pub fn segments(
         }
         let code = structure.stereo_bonds.get(&index).copied();
         if crate::graph::is_moved_stereo(code.unwrap_or(0)) {
-            // A frame-shift-moved double bond reads no stereo at all:
-            // the reference's both-slots-one-sign state falls through
-            // the pointed-edge z read (its type hits the switch's
-            // default, ZTYPE_NONE) — the bond is plain here.
             continue;
         }
-        if matches!(code, Some(3 | 4)) {
-            // The crossed/either code: UNKNOWN parity, never geometry.
-            unknown.push((
-                ranks[from].max(ranks[to]),
-                ranks[from].min(ranks[to]),
-                if emission.label_unknown { 'u' } else { '?' },
-            ));
-            continue;
-        }
-        let pair = (ranks[from].max(ranks[to]), ranks[from].min(ranks[to]));
-        match stereogerm(structure, counts, ranks, symmetry, from, to) {
-            Stereogerm::None => continue,
-            Stereogerm::Undefined => undefined.push(pair),
-            Stereogerm::Drawn {
-                left_odd,
-                right_odd,
-            } => {
-                let (sign, hi, lo) = bond_sign(ranks, from, to, left_odd, right_odd);
-                defined.push((hi, lo, sign));
+        let parity = if matches!(code, Some(3 | 4)) {
+            Parity::Unknown
+        } else {
+            match stereogerm(structure, counts, ranks, from, to) {
+                Stereogerm::None => continue,
+                Stereogerm::Undefined => Parity::Undefined,
+                Stereogerm::Drawn {
+                    left_odd,
+                    right_odd,
+                } => Parity::Defined(u32::from(left_odd != right_odd)),
             }
+        };
+        out.push((index, Some(parity)));
+    }
+    out
+}
+
+/// The `/b` segment over a resolved bond table.
+pub(crate) fn render(
+    structure: &Structure,
+    ranks: &[u32],
+    states: &[(usize, Option<super::non_stereo::Parity>)],
+    emission: Emission,
+) -> Vec<(char, String)> {
+    use super::non_stereo::Parity;
+    let mut defined: Vec<(u32, u32, char)> = Vec::new();
+    let mut unknown: Vec<(u32, u32, char)> = Vec::new();
+    let mut undefined: Vec<(u32, u32)> = Vec::new();
+    for &(index, state) in states {
+        let (from, to, _) = structure.bonds[index];
+        let pair = (ranks[from].max(ranks[to]), ranks[from].min(ranks[to]));
+        match state {
+            Some(Parity::Defined(odd)) => {
+                defined.push((pair.0, pair.1, if odd == 1 { '-' } else { '+' }));
+            }
+            Some(Parity::Unknown) => unknown.push((
+                pair.0,
+                pair.1,
+                if emission.label_unknown { 'u' } else { '?' },
+            )),
+            Some(Parity::Undefined) => undefined.push(pair),
+            None => {}
         }
     }
     if defined.is_empty() && !emission.keep_undefined {
@@ -143,6 +175,8 @@ pub fn segments(
 /// candidature — the element window, the charge points, the
 /// tautomeric alternation state, the ring gate and the symmetric-end
 /// prune — so this only reads the ligands and their drawn directions.
+/// Equivalent ligands are the calculated removal's question
+/// ([`super::non_stereo`]), not this read's.
 enum Stereogerm {
     /// The ends do not carry two readable ligands apiece, or a heavy
     /// ligand has no coordinates (the unlaid contract).
@@ -165,21 +199,15 @@ fn stereogerm(
     structure: &Structure,
     counts: &[u32],
     ranks: &[u32],
-    symmetry: &[u32],
     a: usize,
     b: usize,
 ) -> Stereogerm {
-    let left = end_ligands(structure, counts, ranks, symmetry, a, b);
-    let right = end_ligands(structure, counts, ranks, symmetry, b, a);
+    let left = end_ligands(structure, counts, ranks, a, b);
+    let right = end_ligands(structure, counts, ranks, b, a);
     let (left, right) = match (left, right) {
         (Some(left), Some(right)) => (left, right),
         _ => return Stereogerm::None,
     };
-    // Two distinct ligands at each end — the symmetry class is the
-    // identity (tetramethylethene's methyls share a class).
-    if left[0].class == left[1].class || right[0].class == right[1].class {
-        return Stereogerm::None;
-    }
     let Some(end_a) = structure.positions.get(a).copied() else {
         return Stereogerm::None;
     };
@@ -286,7 +314,6 @@ fn end_ligands(
     structure: &Structure,
     counts: &[u32],
     ranks: &[u32],
-    symmetry: &[u32],
     atom: usize,
     other: usize,
 ) -> Option<[Ligand; 2]> {
@@ -302,7 +329,6 @@ fn end_ligands(
                 None
             }?;
             Some(Ligand {
-                class: symmetry[neighbor],
                 number: ranks[neighbor],
                 position: structure.positions.get(neighbor).copied(),
             })
@@ -336,25 +362,6 @@ fn end_ligands(
     Some([ligands[0], ligands[1]])
 }
 
-/// The sign for one drawn stereogerm, with its endpoint ranks
-/// descending: `+` when the two half-parities agree, `−` when they
-/// differ (the reference joins the ends' cyclic orders; in a 2D
-/// drawing both z-directions point the same way, so no inversion
-/// rides on top).
-fn bond_sign(
-    ranks: &[u32],
-    a: usize,
-    b: usize,
-    left_odd: bool,
-    right_odd: bool,
-) -> (char, u32, u32) {
-    (
-        if left_odd == right_odd { '+' } else { '-' },
-        ranks[a].max(ranks[b]),
-        ranks[a].min(ranks[b]),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -378,6 +385,7 @@ mod tests {
             stereo_bonds: Default::default(),
             positions: coords,
             isotopic_h: Default::default(),
+            folded_h: Vec::new(),
             protons_hard_moved: false,
             ride_marks: Vec::new(),
             fold_source: Vec::new(),
@@ -443,6 +451,7 @@ mod tests {
             stereo_bonds: Default::default(),
             positions,
             isotopic_h: Default::default(),
+            folded_h: Vec::new(),
             protons_hard_moved: false,
             ride_marks: Vec::new(),
             fold_source: Vec::new(),
@@ -711,6 +720,7 @@ mod tests {
             stereo_bonds: Default::default(),
             positions: vec![(12.0, 22.0), (72.0, 50.0), (132.0, 50.0)],
             isotopic_h: Default::default(),
+            folded_h: Vec::new(),
             protons_hard_moved: false,
             ride_marks: Vec::new(),
             fold_source: Vec::new(),
@@ -750,6 +760,7 @@ mod tests {
             stereo_bonds: Default::default(),
             positions: coords,
             isotopic_h: Default::default(),
+            folded_h: Vec::new(),
             protons_hard_moved: false,
             ride_marks: Vec::new(),
             fold_source: Vec::new(),

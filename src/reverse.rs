@@ -1545,6 +1545,7 @@ fn reconstruct(layers: Layers) -> Result<Structure> {
         stereo_bonds: Default::default(),
         positions: Vec::new(),
         isotopic_h,
+        folded_h: Vec::new(),
         protons_hard_moved: false,
         ride_marks: Vec::new(),
         taut_ext: Default::default(),

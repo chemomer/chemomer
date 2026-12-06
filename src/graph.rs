@@ -34,6 +34,26 @@ pub struct AtomRecord {
     pub isotope: u16,
 }
 
+/// A hydrogen atom the reader folded onto its carrier, kept for the
+/// isotopic stereo read: the reference reads its removed hydrogens'
+/// drawn positions as ligands of the carrier (ichister.c
+/// `set_stereo_atom_parity`, the `at_removed_H` loop) — a deuterium
+/// drawn off its carbon is what tells a CHD centre's hand.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct FoldedHydrogen {
+    /// The carrier, in the folded numbering.
+    pub carrier: usize,
+    /// The drawn offset from the carrier; `None` when the input
+    /// carried no coordinates.
+    pub offset: Option<(f64, f64)>,
+    /// How the bond reads at the carrier: 0 in plane, 1 up, 2 down,
+    /// 3 the wiggly (either) code. A wedge whose narrow end sits at
+    /// the hydrogen reads as in plane (the pointed-edge contract).
+    pub lift: u8,
+    /// The hydrogen's isotope (0 plain, 2 deuterium, 3 tritium).
+    pub isotope: u16,
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Structure {
     pub atoms: Vec<AtomRecord>,
@@ -66,6 +86,10 @@ pub struct Structure {
     /// isotope-blind (the D/T add to the carrier's plain count); the
     /// /i layer reads this map.
     pub isotopic_h: std::collections::BTreeMap<usize, (u32, u32)>,
+    /// The folded hydrogens with their drawn offsets, for the
+    /// isotopic stereo read (empty for every input but a drawing
+    /// with explicit hydrogen atoms).
+    pub folded_h: Vec<FoldedHydrogen>,
     /// A HARD (DE)PROTONATION phase moved a proton on this structure
     /// (the 5.1b charge-point ride-out or the 5.2b acidic hard
     /// removal) — the reference's FLAG_FORCE_SALT_TAUT: the salt
@@ -281,6 +305,15 @@ impl Structure {
                     .filter(|(carrier, _)| remap.contains_key(carrier))
                     .map(|(carrier, counts)| (remap[carrier], *counts))
                     .collect(),
+                folded_h: self
+                    .folded_h
+                    .iter()
+                    .filter(|hydrogen| remap.contains_key(&hydrogen.carrier))
+                    .map(|hydrogen| FoldedHydrogen {
+                        carrier: remap[&hydrogen.carrier],
+                        ..*hydrogen
+                    })
+                    .collect(),
                 protons_hard_moved: self.protons_hard_moved,
                 ride_marks: Vec::new(),
                 taut_ext: self.taut_ext,
@@ -462,6 +495,7 @@ impl Structure {
         let mut isotopic_h = std::mem::take(&mut self.isotopic_h);
         let mut keep = vec![true; self.atoms.len()];
         let mut folds: Vec<(usize, u32, u16)> = Vec::new();
+        let mut folded: Vec<FoldedHydrogen> = Vec::new();
         for (index, atom) in self.atoms.iter().enumerate() {
             if atom.element != "H" {
                 continue;
@@ -493,7 +527,42 @@ impl Structure {
                 continue;
             }
             keep[index] = false;
-            folds.push((carrier.unwrap(), 1, atom.isotope));
+            let carrier = carrier.expect("a riding hydrogen has a carrier");
+            folds.push((carrier, 1, atom.isotope));
+            let bond = self
+                .bonds
+                .iter()
+                .enumerate()
+                .find_map(|(bond_index, &(from, to, _))| {
+                    ((from == index && to == carrier) || (to == index && from == carrier))
+                        .then_some(bond_index)
+                });
+            let (code, narrow_at_carrier) = match bond {
+                Some(bond_index) => match self.stereo_bonds.get(&bond_index).copied() {
+                    Some(code) if !is_moved_stereo(code) => {
+                        (visible_stereo(code), self.bonds[bond_index].0 == carrier)
+                    }
+                    _ => (0, false),
+                },
+                None => (0, false),
+            };
+            let lift = match (code, narrow_at_carrier) {
+                (1, true) => 1,
+                (6, true) => 2,
+                (4, _) => 3,
+                _ => 0,
+            };
+            let offset = (self.positions.len() == self.atoms.len()).then(|| {
+                let (cx, cy) = self.positions[carrier];
+                let (x, y) = self.positions[index];
+                (x - cx, y - cy)
+            });
+            folded.push(FoldedHydrogen {
+                carrier,
+                offset,
+                lift,
+                isotope: atom.isotope,
+            });
         }
         for (carrier, count, isotope) in folds {
             self.atoms[carrier].h_count += count;
@@ -515,6 +584,10 @@ impl Structure {
             }
         }
         self.fold_source = fold_source;
+        for hydrogen in &mut folded {
+            hydrogen.carrier = remap[hydrogen.carrier];
+        }
+        self.folded_h = folded;
         self.atoms = self
             .atoms
             .iter()

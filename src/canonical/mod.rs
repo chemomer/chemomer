@@ -20,7 +20,9 @@ pub mod bond_stereo;
 pub mod emit;
 pub mod fixedh;
 mod invariants;
+pub(crate) mod isotopic_stereo;
 pub mod metals;
+pub(crate) mod non_stereo;
 mod partition;
 pub mod polymer;
 pub mod protons;
@@ -35,8 +37,8 @@ pub use emit::connection_segment;
 pub use partition::Partition;
 pub use search::{
     base_symmetry, canonical_ranks, canonical_ranks_and_symmetry,
-    canonical_ranks_and_symmetry_stereo, canonical_ranks_isotopic, canonical_table,
-    taut_layer_ranks, taut_ranks_and_symmetry, IsoKey,
+    canonical_ranks_and_symmetry_stereo, canonical_ranks_isotopic, canonical_ranks_isotopic_stereo,
+    canonical_table, taut_layer_ranks, taut_ranks_and_symmetry, IsoKey,
 };
 pub use tautomer::{group_membership, main_canon_groups};
 

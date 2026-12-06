@@ -164,7 +164,13 @@ impl FixedHLayer {
         // at all (the 13C-acetic recording `/i2+1/f/h3H`), and their
         // absence never summons the block (the 13C-ethane recording:
         // no /f).
-        let mi_text = IsotopeLayer.emit(structure)?;
+        // The fixed-H /mi block speaks the isotopic ENTRIES only; the
+        // isotopic stereo sub-layers ride the main /i segment.
+        let mi_text = IsotopeLayer::with_options(Options {
+            no_stereo: true,
+            ..Options::default()
+        })
+        .emit(structure)?;
         let fi_text = self.fixed_isotopes(structure)?;
         let fi_segment = match (&mi_text, &fi_text) {
             (None, None) => None,
