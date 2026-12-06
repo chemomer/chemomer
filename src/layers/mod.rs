@@ -85,7 +85,7 @@ pub fn default_layers(
         Box::new(stereo::TLayer::with_options(options.clone())),
         Box::new(stereo::MLayer::with_options(options.clone())),
         Box::new(stereo::SLayer::with_options(options.clone())),
-        Box::new(isotope::IsotopeLayer),
+        Box::new(isotope::IsotopeLayer::with_options(options.clone())),
     ];
     if let Some(fixed) = fixed_h {
         layers.push(Box::new(fixedh::FixedHLayer::new(fixed, options.clone())));

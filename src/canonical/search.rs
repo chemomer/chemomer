@@ -451,6 +451,91 @@ pub fn canonical_ranks_isotopic(
     (0..n).map(|atom| informed.rank_of(atom)).collect()
 }
 
+/// The stereo-informed ranking verdict over the ISOTOPIC keys: the
+/// second canonicalization's stereo pass (`StereoIsotopic`). When no
+/// symmetry class splits on a key the plain stereo verdict stands;
+/// otherwise the auxiliary ordering (pass-1 class, iso key) seeds the
+/// stage-two search and the isotopic rows ride the terminal compare
+/// ahead of the stereo rows. A deuterium that breaks a ring's flip
+/// symmetry turns the main layer's relative parities absolute here.
+pub fn canonical_ranks_isotopic_stereo(
+    adjacency: &[Vec<usize>],
+    invariants: &[(u16, u16)],
+    hydrogens: &[u32],
+    groups: &[(u32, Vec<usize>)],
+    iso_keys: &[Option<IsoKey>],
+    centers: &[(usize, Vec<usize>, u32)],
+) -> StereoRanking {
+    let n = adjacency.len();
+    let (_, symmetry) = canonical_ranks_and_symmetry(adjacency, invariants, hydrogens, groups);
+    let mut first_key: std::collections::BTreeMap<u32, Option<IsoKey>> =
+        std::collections::BTreeMap::new();
+    let mut splits = false;
+    for atom in 0..n {
+        match first_key.get(&symmetry[atom]) {
+            None => {
+                first_key.insert(symmetry[atom], iso_keys[atom]);
+            }
+            Some(&key) => {
+                if key != iso_keys[atom] {
+                    splits = true;
+                }
+            }
+        }
+    }
+    if !splits {
+        return canonical_ranks_and_symmetry_stereo(
+            adjacency, invariants, hydrogens, groups, centers,
+        );
+    }
+    let mut distinct: Vec<Option<IsoKey>> = iso_keys.to_vec();
+    distinct.sort_by_key(|&key| iso_row(key));
+    distinct.dedup();
+    let ordinal = |key: Option<IsoKey>| -> u32 {
+        distinct
+            .binary_search_by(|probe| iso_row(*probe).cmp(&iso_row(key)))
+            .expect("every key is in the distinct list") as u32
+    };
+    let aux_invariants: Vec<(u32, u32)> = (0..n)
+        .map(|atom| (symmetry[atom], ordinal(iso_keys[atom])))
+        .collect();
+    let mut aux = Partition::initial_pair(&aux_invariants);
+    aux.refine(adjacency);
+    let aux_rank: Vec<u32> = (0..n).map(|atom| aux.rank_of(atom)).collect();
+    let run = |flip: bool| {
+        let (ranks, symmetry) = search_with_stereo_keys(
+            adjacency,
+            invariants,
+            hydrogens,
+            groups,
+            centers,
+            flip,
+            Some(iso_keys),
+        );
+        let pairs = super::stereo::terminal_pairs(centers, &ranks, flip);
+        (ranks, symmetry, pairs)
+    };
+    let _ = aux_rank;
+    let (abs_ranks, abs_symmetry, abs_pairs) = run(false);
+    let (inv_ranks, inv_symmetry, inv_pairs) = run(true);
+    let mut sign = 0;
+    for index in 0..abs_pairs.len().min(inv_pairs.len()) {
+        if abs_pairs[index].0 != inv_pairs[index].0 {
+            sign = i32::from(inv_pairs[index].0 > abs_pairs[index].0) * 2 - 1;
+            break;
+        }
+        if abs_pairs[index].1 != inv_pairs[index].1 {
+            sign = i32::from(inv_pairs[index].1 > abs_pairs[index].1) * 2 - 1;
+            break;
+        }
+    }
+    if sign < 0 {
+        (inv_ranks, inv_symmetry, (inv_pairs, abs_pairs, -1))
+    } else {
+        (abs_ranks, abs_symmetry, (abs_pairs, inv_pairs, sign))
+    }
+}
+
 /// The stereo-informed ranking verdict: ranks and symmetry of the
 /// winning pass, plus the inversion comparison `(main_pairs,
 /// inv_pairs, sign)` — sign is -1 when the inverted pass won (its
@@ -522,6 +607,25 @@ fn search_with_stereo(
     centers: &[(usize, Vec<usize>, u32)],
     flip: bool,
 ) -> (Vec<u32>, Vec<u32>) {
+    search_with_stereo_keys(
+        adjacency, invariants, hydrogens, groups, centers, flip, None,
+    )
+}
+
+/// [`search_with_stereo`] with the isotopic keys in the terminal
+/// compare (layer 4, ahead of the stereo rows): the isotopic stereo
+/// canonicalization the reference's second pass runs when the isotopic
+/// substitution splits a symmetry class.
+#[allow(clippy::too_many_arguments)]
+fn search_with_stereo_keys(
+    adjacency: &[Vec<usize>],
+    invariants: &[(u16, u16)],
+    hydrogens: &[u32],
+    groups: &[(u32, Vec<usize>)],
+    centers: &[(usize, Vec<usize>, u32)],
+    flip: bool,
+    iso_keys: Option<&[Option<IsoKey>]>,
+) -> (Vec<u32>, Vec<u32>) {
     let n = adjacency.len();
     let hfree = hfree_canonical(adjacency, invariants);
     let symmetry = orbit_min_symmetry(&hfree.final_search);
@@ -532,7 +636,7 @@ fn search_with_stereo(
             best: None,
             orbits: Orbits::new(n),
         };
-        descend_hfree_stereo(&hfree.root, adjacency, centers, flip, &mut state);
+        descend_hfree_stereo(&hfree.root, adjacency, centers, flip, iso_keys, &mut state);
         let winner = state.best.expect("a discrete partition is always reached");
         let ranks = (0..n).map(|atom| winner.rank_of(atom)).collect();
         let mut min_by_root = vec![u32::MAX; n];
@@ -552,8 +656,9 @@ fn search_with_stereo(
     aux.refine(adjacency);
     let aux_rank: Vec<u32> = (0..n).map(|atom| aux.rank_of(atom)).collect();
     let base = &hfree.h_seed;
-    let (informed, informed_orbits) =
-        search_stage_two_stereo(adjacency, base, &aux_rank, hydrogens, groups, centers, flip);
+    let (informed, informed_orbits) = search_stage_two_stereo(
+        adjacency, base, &aux_rank, hydrogens, groups, centers, flip, iso_keys,
+    );
     let ranks: Vec<u32> = (0..n).map(|atom| informed.rank_of(atom)).collect();
     // The walk's theta partition, as in the stereo-free path.
     let informed_symmetry = orbit_minima(&ranks, &informed_orbits);
@@ -572,13 +677,24 @@ fn descend_hfree_stereo(
     adjacency: &[Vec<usize>],
     centers: &[(usize, Vec<usize>, u32)],
     flip: bool,
+    iso_keys: Option<&[Option<IsoKey>]>,
     state: &mut StereoStageOneState,
 ) {
     match partition.first_nonsingleton_cell() {
         None => {
             let table = ConnectionTable::build(partition.ranks(), adjacency);
+            let iso_rows = |p: &Partition| -> Vec<(u8, i32, u32, u32)> {
+                match iso_keys {
+                    None => Vec::new(),
+                    Some(keys) => (0..adjacency.len())
+                        .map(|position| iso_row(keys[p.at_number()[position]]))
+                        .collect(),
+                }
+            };
             if let Some(first) = &state.first {
-                if table.entries() == ConnectionTable::build(first.ranks(), adjacency).entries() {
+                if table.entries() == ConnectionTable::build(first.ranks(), adjacency).entries()
+                    && iso_rows(partition) == iso_rows(first)
+                {
                     for position in 0..adjacency.len() {
                         state
                             .orbits
@@ -596,6 +712,16 @@ fn descend_hfree_stereo(
                         std::cmp::Ordering::Greater => true,
                         std::cmp::Ordering::Less => false,
                         std::cmp::Ordering::Equal => {
+                            // The isotopic rows are layer 4 of the
+                            // terminal compare, ahead of the stereo rows.
+                            match iso_rows(partition).cmp(&iso_rows(best_partition)) {
+                                std::cmp::Ordering::Greater => return,
+                                std::cmp::Ordering::Less => {
+                                    state.best = Some(partition.clone());
+                                    return;
+                                }
+                                std::cmp::Ordering::Equal => {}
+                            }
                             // The stereo rows keep the reference's own
                             // (minimizing) ordering: witnessed on the
                             // dichlorobutane pair, whose table-equal
@@ -610,6 +736,7 @@ fn descend_hfree_stereo(
                                 );
                             if stereo_order == std::cmp::Ordering::Equal
                                 && table.entries() == best_table.entries()
+                                && iso_rows(partition) == iso_rows(best_partition)
                             {
                                 // The reference's L10 joins theta from
                                 // the best leaf's isomorphisms too
@@ -653,7 +780,7 @@ fn descend_hfree_stereo(
                 }
                 let mut branch = partition.clone();
                 branch.individualize(adjacency, v);
-                descend_hfree_stereo(&branch, adjacency, centers, flip, state);
+                descend_hfree_stereo(&branch, adjacency, centers, flip, iso_keys, state);
             }
         }
     }
@@ -668,6 +795,7 @@ fn search_stage_two_stereo(
     groups: &[(u32, Vec<usize>)],
     centers: &[(usize, Vec<usize>, u32)],
     flip: bool,
+    iso_keys: Option<&[Option<IsoKey>]>,
 ) -> (Partition, Orbits) {
     let n = adjacency.len();
     let mut best: Option<Partition> = None;
@@ -681,6 +809,7 @@ fn search_stage_two_stereo(
         groups,
         centers,
         flip,
+        iso_keys,
         &mut first,
         &mut best,
         &mut orbits,
@@ -700,6 +829,7 @@ fn descend_stereo(
     groups: &[(u32, Vec<usize>)],
     centers: &[(usize, Vec<usize>, u32)],
     flip: bool,
+    iso_keys: Option<&[Option<IsoKey>]>,
     first: &mut Option<Partition>,
     best: &mut Option<Partition>,
     orbits: &mut Orbits,
@@ -709,12 +839,21 @@ fn descend_stereo(
         None => {
             let ranks = partition.ranks();
             let table = ConnectionTable::build(ranks, adjacency);
+            let iso_rows = |p: &Partition| -> Vec<(u8, i32, u32, u32)> {
+                match iso_keys {
+                    None => Vec::new(),
+                    Some(keys) => (0..adjacency.len())
+                        .map(|position| iso_row(keys[p.at_number()[position]]))
+                        .collect(),
+                }
+            };
             let matches = |other: &Partition| {
                 table.entries() == ConnectionTable::build(other.ranks(), adjacency).entries()
                     && (0..adjacency.len()).all(|position| {
                         hydrogens[other.at_number()[position]]
                             == hydrogens[partition.at_number()[position]]
                     })
+                    && iso_rows(other) == iso_rows(partition)
             };
             if let Some(first_partition) = first {
                 if matches(first_partition) {
@@ -763,31 +902,45 @@ fn descend_stereo(
                                         std::cmp::Ordering::Greater => true,
                                         std::cmp::Ordering::Less => false,
                                         std::cmp::Ordering::Equal => {
-                                            // The stereo rows keep the
-                                            // reference's own (minimizing)
-                                            // ordering: witnessed on the
-                                            // dichlorobutane pair, whose
-                                            // table-equal terminals the
-                                            // stereo rows split.
-                                            let stereo_order = stereo_rows(partition)
-                                                .cmp(&stereo_rows(best_partition));
-                                            if stereo_order == std::cmp::Ordering::Equal
-                                                && table.entries() == best_table.entries()
-                                                && counts(partition) == counts(best_partition)
+                                            // The isotopic rows are layer 4
+                                            // of the terminal compare,
+                                            // ahead of the stereo rows.
+                                            match iso_rows(partition).cmp(&iso_rows(best_partition))
                                             {
-                                                // The reference's L10 rho
-                                                // path: the best leaf's
-                                                // isomorphisms witness
-                                                // theta too (see
-                                                // descend_hfree_stereo).
-                                                for position in 0..adjacency.len() {
-                                                    orbits.union(
-                                                        best_partition.at_number()[position],
-                                                        partition.at_number()[position],
-                                                    );
+                                                std::cmp::Ordering::Greater => true,
+                                                std::cmp::Ordering::Less => false,
+                                                std::cmp::Ordering::Equal => {
+                                                    // The stereo rows keep the
+                                                    // reference's own (minimizing)
+                                                    // ordering: witnessed on the
+                                                    // dichlorobutane pair, whose
+                                                    // table-equal terminals the
+                                                    // stereo rows split.
+                                                    let stereo_order = stereo_rows(partition)
+                                                        .cmp(&stereo_rows(best_partition));
+                                                    if stereo_order == std::cmp::Ordering::Equal
+                                                        && table.entries() == best_table.entries()
+                                                        && counts(partition)
+                                                            == counts(best_partition)
+                                                        && iso_rows(partition)
+                                                            == iso_rows(best_partition)
+                                                    {
+                                                        // The reference's L10 rho
+                                                        // path: the best leaf's
+                                                        // isomorphisms witness
+                                                        // theta too (see
+                                                        // descend_hfree_stereo).
+                                                        for position in 0..adjacency.len() {
+                                                            orbits.union(
+                                                                best_partition.at_number()
+                                                                    [position],
+                                                                partition.at_number()[position],
+                                                            );
+                                                        }
+                                                    }
+                                                    stereo_order == std::cmp::Ordering::Less
                                                 }
                                             }
-                                            stereo_order == std::cmp::Ordering::Less
                                         }
                                     }
                                 }
@@ -815,7 +968,8 @@ fn descend_stereo(
         let mut branch = partition.clone();
         branch.individualize(adjacency, v);
         descend_stereo(
-            &branch, adjacency, aux_rank, hydrogens, groups, centers, flip, first, best, orbits,
+            &branch, adjacency, aux_rank, hydrogens, groups, centers, flip, iso_keys, first, best,
+            orbits,
         );
     }
 }

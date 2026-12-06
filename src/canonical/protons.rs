@@ -1852,6 +1852,7 @@ mod tests {
             stereo_bonds: Default::default(),
             positions: Default::default(),
             isotopic_h: Default::default(),
+            folded_h: Vec::new(),
             protons_hard_moved: false,
             ride_marks: Vec::new(),
             fold_source: Vec::new(),

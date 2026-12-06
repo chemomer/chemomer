@@ -56,6 +56,19 @@ pub(crate) enum Lift {
     Either,
 }
 
+impl Lift {
+    /// The fold's lift code ([`crate::graph::FoldedHydrogen::lift`]):
+    /// 0 in plane, 1 up, 2 down, 3 the wiggly (either) code.
+    pub(crate) fn from_code(code: u8) -> Lift {
+        match code {
+            1 => Lift::Up,
+            2 => Lift::Down,
+            3 => Lift::Either,
+            _ => Lift::Plane,
+        }
+    }
+}
+
 /// The centre's verdict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Verdict {
