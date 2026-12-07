@@ -3,7 +3,9 @@
 //! deltas read `{rank}{±delta}` against the element's standard mass
 //! (`i1+2` for 18O, `i1-2` for 125I). Isotopic H rides its carrier's
 //! rank — `{rank}{T<n>}{D<n>}` per carrier (`i1D3,2D`), T before D,
-//! counts omitted when 1 — except on an exchangeable site (the
+//! counts omitted when 1 — and a carrier that also carries a heavy
+//! delta carries both on one token (`1+1D4`, an explicit `[12C]`
+//! under deuteriums `1+0D2`) — except on an exchangeable site (the
 //! reference's MakeIsotopicHGroup candidate scan: a tautomeric
 //! endpoint, a heteroatom whose H may donate — an amine's, an aniline's,
 //! a pyrrole's, a thiol's, water's — where the aggregate form
@@ -14,6 +16,7 @@ use crate::graph::Structure;
 use crate::layers::standardization;
 use crate::layers::{order, LayerEmitter};
 use crate::options::Options;
+use std::collections::BTreeMap;
 
 pub struct IsotopeLayer {
     options: Options,
@@ -42,12 +45,16 @@ impl LayerEmitter for IsotopeLayer {
     fn emit(&self, structure: &Structure) -> Result<Option<String>> {
         standardization::ensure_typable_charges(structure)?;
         let exchangeable = exchangeable_sites(structure);
-        let mut entries: Vec<(u32, String)> = Vec::new();
+        // One token per atom: a carrier's heavy delta and its
+        // isotopic hydrogens ride the same token (`1+1D4`; an explicit
+        // `[12C]` under two deuteriums `1+0D2`), never two entries on
+        // one rank — the reference's marker format (ichiprt1.c).
+        let mut entries: BTreeMap<u32, String> = BTreeMap::new();
         let mut mobile_d = 0u32;
         let mut mobile_t = 0u32;
         for (index, atom) in structure.atoms.iter().enumerate() {
             if let Some(entry) = heavy_entry(atom.isotope, &atom.element) {
-                entries.push((index as u32, entry));
+                entries.entry(index as u32).or_default().push_str(&entry);
             }
         }
         for (carrier, (d, t)) in &structure.isotopic_h {
@@ -55,9 +62,13 @@ impl LayerEmitter for IsotopeLayer {
                 mobile_d += d;
                 mobile_t += t;
             } else {
-                entries.push((*carrier as u32, h_entry(*t, *d)));
+                entries
+                    .entry(*carrier as u32)
+                    .or_default()
+                    .push_str(&h_entry(*t, *d));
             }
         }
+        let mut entries: Vec<(u32, String)> = entries.into_iter().collect();
         if entries.is_empty() && mobile_d == 0 && mobile_t == 0 {
             return Ok(None);
         }
