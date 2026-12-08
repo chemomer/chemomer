@@ -51,14 +51,57 @@ impl Parity {
     }
 }
 
+/// One stereo bond's topology — the reference's `(at_1, i_next_at_1,
+/// at_2, i_next_at_2)`: each end with the neighbour it faces across
+/// the stereo bond. A double bond faces its own pair both ways; a
+/// cumulene chain's ends each face the first middle atom, and the
+/// middle atoms ride between them (`>X=C=C=Y<`: one, an allene — a
+/// stereocentre printed at the middle atom; `>X=C=C=C=Y<`: two, a
+/// long stereogenic bond). The reference stores an allene at its two
+/// ends only, so a walk crossing the chain sees a stereo bond when
+/// it steps from an end and a plain bond when it steps from a middle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Topology {
+    /// `(end, the neighbour it faces)`, per end.
+    pub faces: [(usize, usize); 2],
+    /// The middle atoms from the first face's end to the second's,
+    /// `chain` of them (`MAX_CUMULENE_LEN` = 2).
+    pub middles: [usize; 2],
+    /// 0 for a double bond; odd makes an allene.
+    pub chain: u8,
+}
+
+impl Topology {
+    /// A double bond's topology.
+    pub(crate) fn double(from: usize, to: usize) -> Self {
+        Self {
+            faces: [(from, to), (to, from)],
+            middles: [0, 0],
+            chain: 0,
+        }
+    }
+
+    /// The two end atoms.
+    pub(crate) fn ends(self) -> (usize, usize) {
+        (self.faces[0].0, self.faces[1].0)
+    }
+
+    /// The atom the stereocentre sits on: an allene's middle, else
+    /// `None` (a bond, printed between its ends).
+    pub(crate) fn allene_center(self) -> Option<usize> {
+        (self.chain % 2 == 1).then(|| self.middles[self.chain as usize / 2])
+    }
+}
+
 /// The stereo elements of one perception: every potential centre and
-/// every candidate double bond with its parity, `None` once removed.
+/// every candidate stereo bond (a double bond or a cumulene chain)
+/// with its parity, `None` once removed.
 #[derive(Debug, Default)]
 pub(crate) struct Elements {
     /// `(atom, parity)` per potential tetrahedral centre.
     pub centers: Vec<(usize, Option<Parity>)>,
-    /// `(bond index, parity)` per candidate double bond.
-    pub bonds: Vec<(usize, Option<Parity>)>,
+    /// `(topology, parity)` per candidate stereo bond.
+    pub bonds: Vec<(Topology, Option<Parity>)>,
 }
 
 impl Elements {
@@ -69,19 +112,20 @@ impl Elements {
             .and_then(|(_, parity)| *parity)
     }
 
-    fn bond(&self, structure: &Structure, a: usize, b: usize) -> Option<Parity> {
-        self.bonds.iter().find_map(|&(index, parity)| {
-            let &(from, to, _) = structure.bonds.get(index)?;
-            ((from == a && to == b) || (from == b && to == a))
-                .then_some(parity)
-                .flatten()
+    /// The stereo bond a walk crosses stepping `a → b`: the element
+    /// whose face is exactly that step — a chain's end facing its
+    /// middle, never its middle facing an end.
+    fn bond(&self, a: usize, b: usize) -> Option<Parity> {
+        self.bonds.iter().find_map(|&(topology, parity)| {
+            topology.faces.contains(&(a, b)).then_some(parity).flatten()
         })
     }
 
-    fn is_bond_end(&self, structure: &Structure, atom: usize) -> bool {
-        self.bonds.iter().any(|&(index, parity)| {
-            parity.is_some()
-                && matches!(structure.bonds.get(index), Some(&(from, to, _)) if from == atom || to == atom)
+    /// Whether the atom carries a stereo bond (an end, never a chain's
+    /// middle).
+    fn is_bond_end(&self, atom: usize) -> bool {
+        self.bonds.iter().any(|&(topology, parity)| {
+            parity.is_some() && topology.faces.iter().any(|&(end, _)| end == atom)
         })
     }
 }
@@ -90,16 +134,27 @@ impl Elements {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tested {
     Center(usize),
-    Bond(usize, usize),
+    /// A stereo bond at one of its faces (the end the ligand pair
+    /// sits on).
+    Bond {
+        topology: Topology,
+        face: usize,
+    },
 }
 
 impl Tested {
     fn is_edge(self, a: usize, b: usize) -> bool {
         match self {
-            Self::Bond(start, opposite) => {
-                (a, b) == (start, opposite) || (a, b) == (opposite, start)
-            }
+            Self::Bond { topology, .. } => topology.faces.contains(&(a, b)),
             Self::Center(_) => false,
+        }
+    }
+
+    /// The tested bond's topology.
+    fn topology(self) -> Option<Topology> {
+        match self {
+            Self::Bond { topology, .. } => Some(topology),
+            Self::Center(_) => None,
         }
     }
 }
@@ -234,8 +289,7 @@ fn traverse(
             // One of the pair stereogenic, the other not: the paths
             // cannot be told apart by comparison. A stereo-bond end is
             // exempt — the bond loop judges it.
-            if !elements.is_bond_end(ctx.structure, u1) && !elements.is_bond_end(ctx.structure, u2)
-            {
+            if !elements.is_bond_end(u1) && !elements.is_bond_end(u2) {
                 match (elements.center(u1), elements.center(u2)) {
                     (None, None) => {}
                     (Some(p1), Some(p2)) if p1.ill_defined() != p2.ill_defined() => return None,
@@ -271,10 +325,7 @@ fn traverse(
             }
             // The crossed edges: a stereo bond and a plain bond differ;
             // two stereo bonds of different ill-defined state differ.
-            let (edge1, edge2) = (
-                elements.bond(ctx.structure, u1, n1),
-                elements.bond(ctx.structure, u2, n2),
-            );
+            let (edge1, edge2) = (elements.bond(u1, n1), elements.bond(u2, n2));
             if edge1.is_some() != edge2.is_some() {
                 return None;
             }
@@ -307,7 +358,7 @@ fn judge(
 ) -> Outcome {
     let start = match tested {
         Tested::Center(atom) => atom,
-        Tested::Bond(atom, _) => atom,
+        Tested::Bond { topology, face } => topology.faces[face].0,
     };
     let Some(walk) = traverse(ctx, elements, tested, start, left, right) else {
         return Outcome::Keep;
@@ -321,14 +372,15 @@ fn judge(
         .copied()
         .filter(|&atom| atom != left && atom != right)
         .collect();
-    if let Tested::Bond(_, opposite) = tested {
-        others.retain(|&atom| atom != opposite);
+    if let Tested::Bond { topology, face } = tested {
+        let (opposite, opposite_partner) = topology.faces[1 - face];
+        others.retain(|&atom| atom != topology.faces[face].1);
         if walk.left[opposite] || walk.right[opposite] {
             others.extend(
                 ctx.neighbors[opposite]
                     .iter()
                     .copied()
-                    .filter(|&a| a != start),
+                    .filter(|&a| a != opposite_partner),
             );
         }
     }
@@ -382,17 +434,11 @@ fn judge(
             }
         }
     }
-    for &(index, parity) in &elements.bonds {
+    for &(topology, parity) in &elements.bonds {
         let Some(parity) = parity else { continue };
-        let &(a, b, _) = ctx
-            .structure
-            .bonds
-            .get(index)
-            .expect("a bond of the structure");
-        if let Tested::Bond(start, opposite) = tested {
-            if (a, b) == (start, opposite) || (a, b) == (opposite, start) {
-                continue;
-            }
+        let [(a, partner_a), (b, partner_b)] = topology.faces;
+        if tested.topology() == Some(topology) {
+            continue;
         }
         let (t1, t2) = (walk.left[a] && walk.left[b], walk.right[a] && walk.right[b]);
         if !t1 && !t2 {
@@ -403,7 +449,10 @@ fn judge(
         }
         let (moved_a, moved_b) = (walk.moved(a), walk.moved(b));
         if !moved_a && !moved_b {
-            if ring && (walk.reorder(&ctx.neighbors[a], b) || walk.reorder(&ctx.neighbors[b], a)) {
+            if ring
+                && (walk.reorder(&ctx.neighbors[a], partner_a)
+                    || walk.reorder(&ctx.neighbors[b], partner_b))
+            {
                 return Outcome::Keep;
             }
             continue;
@@ -413,7 +462,7 @@ fn judge(
             // numbering (`GetStereoNeighborPos` fails).
             return Outcome::Keep;
         }
-        let Some(twin) = elements.bond(ctx.structure, walk.tau[a], walk.tau[b]) else {
+        let Some(twin) = elements.bond(walk.tau[a], walk.tau[partner_a]) else {
             return Outcome::Keep;
         };
         match (parity, twin) {
@@ -422,7 +471,8 @@ fn judge(
                     return Outcome::Keep;
                 }
                 if ring {
-                    if let Tested::Bond(s, o) = tested {
+                    if let Some(tested_topology) = tested.topology() {
+                        let (s, o) = tested_topology.ends();
                         let (cs, co, ca, cb) = (
                             ctx.ligand_symmetry[s],
                             ctx.ligand_symmetry[o],
@@ -475,16 +525,15 @@ fn replace(current: Parity, outcome: Outcome) -> Option<Parity> {
 fn pass(ctx: &Context, elements: &mut Elements, bonds: bool, ring: bool) -> bool {
     let mut work: Vec<(usize, Tested, Vec<usize>)> = Vec::new();
     if bonds {
-        for &(index, _) in &elements.bonds {
-            let (from, to, _) = ctx.structure.bonds[index];
-            for (end, other) in [(from, to), (to, from)] {
+        for (key, &(topology, _)) in elements.bonds.iter().enumerate() {
+            for (face, &(end, other)) in topology.faces.iter().enumerate() {
                 let ligands: Vec<usize> = ctx.neighbors[end]
                     .iter()
                     .copied()
                     .filter(|&atom| atom != other)
                     .collect();
                 if ligands.len() == 2 {
-                    work.push((index, Tested::Bond(end, other), ligands));
+                    work.push((key, Tested::Bond { topology, face }, ligands));
                 }
             }
         }
@@ -496,11 +545,7 @@ fn pass(ctx: &Context, elements: &mut Elements, bonds: bool, ring: bool) -> bool
     let mut changed = false;
     for (key, tested, ligands) in work {
         let current = if bonds {
-            elements
-                .bonds
-                .iter()
-                .find(|(index, _)| *index == key)
-                .and_then(|(_, state)| *state)
+            elements.bonds.get(key).and_then(|(_, state)| *state)
         } else {
             elements
                 .centers
@@ -534,12 +579,7 @@ fn pass(ctx: &Context, elements: &mut Elements, bonds: bool, ring: bool) -> bool
                         if next != state {
                             state = next;
                             *if bonds {
-                                &mut elements
-                                    .bonds
-                                    .iter_mut()
-                                    .find(|(index, _)| *index == key)
-                                    .expect("the bond")
-                                    .1
+                                &mut elements.bonds[key].1
                             } else {
                                 &mut elements
                                     .centers
@@ -556,12 +596,7 @@ fn pass(ctx: &Context, elements: &mut Elements, bonds: bool, ring: bool) -> bool
         }
         if removed {
             *if bonds {
-                &mut elements
-                    .bonds
-                    .iter_mut()
-                    .find(|(index, _)| *index == key)
-                    .expect("the bond")
-                    .1
+                &mut elements.bonds[key].1
             } else {
                 &mut elements
                     .centers
