@@ -25,6 +25,17 @@
 //! segment lists each pair with the endpoint ranks descending; /b
 //! comes between /p and /t.
 //!
+//! A cumulene chain is one stereo bond spanning its `=C=` middle
+//! atoms (the reference's `chain_length`; at most two). An odd chain
+//! is an allene: a stereocentre at its middle atom, printed in `/t`
+//! ([`super::stereo`]) — its parity is the two ends' half-parities
+//! joined through a triple product along the axis, which a flat
+//! drawing leaves near zero, the geometry not well defined, so a
+//! laid allene reads UNDEFINED (`?`) and a drawn 3D one is a port yet
+//! to make. An even chain is a long stereogenic bond, joined like a
+//! double bond. The candidate walk registers a chain by its two END
+//! atoms; a mark that is no bond of the structure is one.
+//!
 //! Non-defined members: a crossed/either code (3 or 4) on the double
 //! bond marks UNKNOWN parity — labelled `u` under the SLUUD knob and
 //! `?` otherwise; a stereogerm whose drawn sides are degenerate is
@@ -33,6 +44,7 @@
 //! SUU knob keeps it (the probes: `-SUU` on the collinear/crossed
 //! butene records `b4-3?`, `-SUU -SLUUD` records `b4-3u`).
 
+use super::non_stereo::Topology;
 use super::stereo::Emission;
 use crate::graph::Structure;
 
@@ -68,7 +80,7 @@ pub fn segments(
 ) -> Vec<(char, String)> {
     let perception =
         super::stereo::perceive(structure, counts, ranks, symmetry, emission.allow_at_pseudo);
-    render(structure, ranks, &perception.bonds, emission)
+    render(ranks, &perception.bonds, emission)
 }
 
 /// The candidate double bonds with their drawn parity states — the
@@ -85,7 +97,7 @@ pub(crate) fn states(
     counts: &[u32],
     ranks: &[u32],
     symmetry: &[u32],
-) -> Vec<(usize, Option<super::non_stereo::Parity>)> {
+) -> Vec<(Topology, Option<super::non_stereo::Parity>)> {
     use super::non_stereo::Parity;
     let mut out = Vec::new();
     let mut marks: Option<Vec<(usize, usize)>> = None;
@@ -109,7 +121,7 @@ pub(crate) fn states(
         let parity = if matches!(code, Some(3 | 4)) {
             Parity::Unknown
         } else {
-            match stereogerm(structure, counts, ranks, from, to) {
+            match stereogerm(structure, counts, ranks, Topology::double(from, to)) {
                 Stereogerm::None => continue,
                 Stereogerm::Undefined => Parity::Undefined,
                 Stereogerm::Drawn {
@@ -118,24 +130,142 @@ pub(crate) fn states(
                 } => Parity::Defined(u32::from(left_odd != right_odd)),
             }
         };
-        out.push((index, Some(parity)));
+        out.push((Topology::double(from, to), Some(parity)));
+    }
+    // The cumulene chains: the walk registered each by its two end
+    // atoms, which are no bond of the structure.
+    let Some(marks) = marks else {
+        return out;
+    };
+    for &(left, right) in &marks {
+        if structure
+            .bonds
+            .iter()
+            .any(|&(from, to, _)| (from == left && to == right) || (from == right && to == left))
+        {
+            continue;
+        }
+        let Some((topology, chain)) = chain_topology(structure, counts, left, right) else {
+            continue;
+        };
+        let codes: Vec<Option<u8>> = chain
+            .iter()
+            .map(|&index| structure.stereo_bonds.get(&index).copied())
+            .collect();
+        if codes
+            .iter()
+            .any(|&code| crate::graph::is_moved_stereo(code.unwrap_or(0)))
+        {
+            continue;
+        }
+        let parity = if codes.iter().any(|code| matches!(code, Some(3 | 4))) {
+            Parity::Unknown
+        } else {
+            match stereogerm(structure, counts, ranks, topology) {
+                Stereogerm::None => continue,
+                // An allene's join is a triple product along the axis:
+                // a flat drawing leaves it near zero, the geometry not
+                // well defined.
+                _ if topology.chain % 2 == 1 => Parity::Undefined,
+                Stereogerm::Undefined => Parity::Undefined,
+                Stereogerm::Drawn {
+                    left_odd,
+                    right_odd,
+                } => Parity::Defined(u32::from(left_odd != right_odd)),
+            }
+        };
+        out.push((topology, Some(parity)));
     }
     out
 }
 
+/// The cumulene chain between two end atoms the candidate walk
+/// registered: its topology and the bonds along it. The walk has
+/// already accepted the chain; this only recovers its middle atoms.
+fn chain_topology(
+    structure: &Structure,
+    counts: &[u32],
+    left: usize,
+    right: usize,
+) -> Option<(Topology, Vec<usize>)> {
+    let bonds_of = |atom: usize| -> Vec<(usize, usize)> {
+        structure
+            .bonds
+            .iter()
+            .enumerate()
+            .filter_map(|(index, &(from, to, kind))| {
+                let other = if from == atom {
+                    to
+                } else if to == atom {
+                    from
+                } else {
+                    return None;
+                };
+                Some((other, if kind == 2 { index } else { usize::MAX }))
+            })
+            .collect()
+    };
+    let middle = |atom: usize| -> bool {
+        counts[atom] == 0 && {
+            let bonds = bonds_of(atom);
+            bonds.len() == 2 && bonds.iter().all(|&(_, index)| index != usize::MAX)
+        }
+    };
+    let mut chain = Vec::new();
+    let mut middles = Vec::new();
+    let (mut cursor, mut back) = (left, None);
+    loop {
+        if cursor == right {
+            break;
+        }
+        let onward = bonds_of(cursor).into_iter().find(|&(next, index)| {
+            Some(next) != back && index != usize::MAX && (next == right || middle(next))
+        })?;
+        if onward.0 != right && !middle(onward.0) {
+            return None;
+        }
+        chain.push(onward.1);
+        if onward.0 == right {
+            break;
+        }
+        middles.push(onward.0);
+        back = Some(cursor);
+        cursor = onward.0;
+    }
+    if middles.is_empty() || middles.len() > 2 {
+        return None;
+    }
+    let faces = [
+        (left, middles[0]),
+        (right, *middles.last().expect("a chain")),
+    ];
+    let mut padded = [0, 0];
+    padded[..middles.len()].copy_from_slice(&middles);
+    Some((
+        Topology {
+            faces,
+            middles: padded,
+            chain: middles.len() as u8,
+        },
+        chain,
+    ))
+}
+
 /// The `/b` segment over a resolved bond table.
 pub(crate) fn render(
-    structure: &Structure,
     ranks: &[u32],
-    states: &[(usize, Option<super::non_stereo::Parity>)],
+    states: &[(Topology, Option<super::non_stereo::Parity>)],
     emission: Emission,
 ) -> Vec<(char, String)> {
     use super::non_stereo::Parity;
     let mut defined: Vec<(u32, u32, char)> = Vec::new();
     let mut unknown: Vec<(u32, u32, char)> = Vec::new();
     let mut undefined: Vec<(u32, u32)> = Vec::new();
-    for &(index, state) in states {
-        let (from, to, _) = structure.bonds[index];
+    for &(topology, state) in states {
+        if topology.allene_center().is_some() {
+            continue; // printed in /t, at the chain's middle atom
+        }
+        let (from, to) = topology.ends();
         let pair = (ranks[from].max(ranks[to]), ranks[from].min(ranks[to]));
         match state {
             Some(Parity::Defined(odd)) => {
@@ -199,11 +329,11 @@ fn stereogerm(
     structure: &Structure,
     counts: &[u32],
     ranks: &[u32],
-    a: usize,
-    b: usize,
+    topology: Topology,
 ) -> Stereogerm {
-    let left = end_ligands(structure, counts, ranks, a, b);
-    let right = end_ligands(structure, counts, ranks, b, a);
+    let [(a, partner_a), (b, partner_b)] = topology.faces;
+    let left = end_ligands(structure, counts, ranks, a, partner_a);
+    let right = end_ligands(structure, counts, ranks, b, partner_b);
     let (left, right) = match (left, right) {
         (Some(left), Some(right)) => (left, right),
         _ => return Stereogerm::None,
@@ -214,10 +344,16 @@ fn stereogerm(
     let Some(end_b) = structure.positions.get(b).copied() else {
         return Stereogerm::None;
     };
-    let Some(left_odd) = half_parity(end_a, end_b, &left) else {
+    let Some(facing_a) = structure.positions.get(partner_a).copied() else {
         return Stereogerm::None;
     };
-    let Some(right_odd) = half_parity(end_b, end_a, &right) else {
+    let Some(facing_b) = structure.positions.get(partner_b).copied() else {
+        return Stereogerm::None;
+    };
+    let Some(left_odd) = half_parity(end_a, facing_a, &left) else {
+        return Stereogerm::None;
+    };
+    let Some(right_odd) = half_parity(end_b, facing_b, &right) else {
         return Stereogerm::None;
     };
     let (Some(left_odd), Some(right_odd)) = (left_odd, right_odd) else {

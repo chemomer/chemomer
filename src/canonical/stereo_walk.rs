@@ -239,6 +239,7 @@ pub(crate) fn stereo_bond_marks(
         let mut num_wrong_1 = 0u32;
         let mut num_chains = 0u32;
         let mut chain_length = 0usize;
+        let mut chain_back = at_1;
         let mut hetero_n = 0u32;
         let mut hetero_o = 0u32;
         let mut candidates: Vec<usize> = Vec::new();
@@ -289,6 +290,7 @@ pub(crate) fn stereo_bond_marks(
                                 continue;
                             }
                             chain_length = length;
+                            chain_back = back;
                             at_2 = cursor;
                         }
                     }
@@ -325,6 +327,9 @@ pub(crate) fn stereo_bond_marks(
             let mut opposite_hetero_n = 0u32;
             let mut opposite_hetero_o = 0u32;
             let mut found_back = false;
+            // The far end's partner back along the bond or the chain:
+            // the registration end itself, or the chain's last middle
+            // atom (the reference's `next_at_2`).
             for &next in &neighbors[at_2] {
                 let Some(next_bond) = bond_index(at_2, next) else {
                     continue;
@@ -345,7 +350,7 @@ pub(crate) fn stereo_bond_marks(
                 } else if next_type == 4 {
                     num_alt_2 += 1;
                 }
-                if next == at_1 {
+                if next == chain_back {
                     found_back = true;
                 }
             }
@@ -430,10 +435,16 @@ pub(crate) fn stereo_bond_marks(
         }
         // The parity loop's ring gate: is_bond_in_Nmax_memb_ring runs
         // only when both ends share the ring system, and rejects the
-        // bonds in cycles under MIN_SB_RING_SIZE (8).
+        // bonds in cycles under MIN_SB_RING_SIZE (8). The bond it
+        // measures is the registration end's own — for a cumulene
+        // chain, the end's bond to its first middle atom.
         for &at_2 in &candidates {
             if ring.system[at_1] == ring.system[at_2]
-                && super::stereo::in_small_ring_stereo(structure, at_1, at_2)
+                && super::stereo::in_small_ring_stereo(
+                    structure,
+                    at_1,
+                    if chain_length > 0 { chain_back } else { at_2 },
+                )
             {
                 continue;
             }

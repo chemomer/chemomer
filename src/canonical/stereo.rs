@@ -185,9 +185,10 @@ pub(crate) struct Perception {
     /// where the geometry read one, `unknown` for a wiggly mark, and
     /// `dependent` where the removal turned a read parity undefined.
     pub centers: Vec<Center>,
-    /// The candidate double bonds after the removal, `None` a removed
-    /// parity.
-    pub bonds: Vec<(usize, Option<Parity>)>,
+    /// The candidate stereo bonds — double bonds and cumulene
+    /// chains — after the removal, `None` a removed parity. The
+    /// allenes print here's centres' way, at their middle atoms.
+    pub bonds: Vec<(super::non_stereo::Topology, Option<Parity>)>,
 }
 
 /// The main layer's perception: every potential tetrahedral centre and
@@ -305,6 +306,24 @@ fn centers_of(
             unknown: state == Parity::Unknown,
             dependent: !matches!(state, Parity::Defined(_))
                 && matches!(before[index], Some(Parity::Defined(_))),
+        });
+    }
+    // An allene is the reference's stereocentre on the chain's middle
+    // atom (`Copy2StereoBondOrAllene`): it joins the /t rows there,
+    // with the parity the removal left it.
+    for &(topology, state) in &elements.bonds {
+        let (Some(middle), Some(state)) = (topology.allene_center(), state) else {
+            continue;
+        };
+        centers.push(Center {
+            atom: middle,
+            neighbors: neighbors_in_bond_order(structure, middle),
+            parity: match state {
+                Parity::Defined(bit) => Some(bit),
+                _ => None,
+            },
+            unknown: state == Parity::Unknown,
+            dependent: false,
         });
     }
     centers.sort_by_key(|center| ranks[center.atom]);
