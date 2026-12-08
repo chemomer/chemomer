@@ -2121,6 +2121,17 @@ pub(crate) fn mark_alt_bond_types(structure: &Structure, hydrogens: &[u32]) -> V
         })
         .collect();
     let mut marks: Vec<u8> = vec![0u8; structure.bonds.len()];
+    // The reference's SetTautomericBonds (ichitaut.c) runs before the
+    // alternation probes: every bond of a detected tautomeric group
+    // carries BOND_TAUTOM, and the probe loop only adds marks to it —
+    // SetAtomBondType's TAUTOM branch keeps the type. Without this
+    // seeding the deck read ALTERN on the whole tautomer region, and
+    // the stereo-candidate gate — where a TAUTOM bond passes unmarked
+    // — registered the phthalocyanine's C=N bonds as candidates the
+    // reference never had (chemomer#179).
+    for bond in &state.marks {
+        types[*bond] = 8;
+    }
     for atom in 0..n {
         for &(neigh, _) in &context.neighbors[atom] {
             // The reference tests each bond once, from its smaller
