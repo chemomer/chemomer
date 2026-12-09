@@ -759,12 +759,22 @@ impl Engine {
                         })
                         .collect::<Vec<_>>()
                         .join(""),
-                    's' => fields
-                        .iter()
-                        .filter(|field| !field.is_empty())
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join(";"),
+                    's' => {
+                        // The /s type: every component sharing the type
+                        // prints it once (the reference's `s1` for the
+                        // identical lactate pair); differing types stay
+                        // `;`-joined, empties dropped.
+                        let non_empty: Vec<String> = fields
+                            .iter()
+                            .filter(|field| !field.is_empty())
+                            .cloned()
+                            .collect();
+                        if non_empty.windows(2).all(|pair| pair[0] == pair[1]) {
+                            non_empty.first().cloned().unwrap_or_default()
+                        } else {
+                            non_empty.join(";")
+                        }
+                    }
                     _ => merge_runs(fields).join(";"),
                 };
                 out.push_str(&text);
