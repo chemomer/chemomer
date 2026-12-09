@@ -750,10 +750,21 @@ impl Engine {
                 let text = match kind {
                     'm' => fields
                         .iter()
-                        .map(|field| if field.is_empty() { "." } else { field.as_str() })
+                        .map(|field| {
+                            if field.is_empty() {
+                                "."
+                            } else {
+                                field.as_str()
+                            }
+                        })
                         .collect::<Vec<_>>()
                         .join(""),
-                    's' => fields.iter().filter(|field| !field.is_empty()).cloned().collect::<Vec<_>>().join(";"),
+                    's' => fields
+                        .iter()
+                        .filter(|field| !field.is_empty())
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(";"),
                     _ => merge_runs(fields).join(";"),
                 };
                 out.push_str(&text);
