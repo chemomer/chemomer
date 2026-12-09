@@ -720,7 +720,15 @@ impl Engine {
                 out.push_str(&segment);
             }
         }
-        // The remaining kinds after the polymer layer.
+        // The remaining kinds after the polymer layer. The /t /b /i
+        // slots ride the components' `;` list with the empties kept
+        // (a trailing `;` for a component without the layer, the
+        // recordings' `t2-;`), the /m concatenates each component's
+        // inversion bit DIRECTLY — no separators, a `.` for a
+        // component without stereo, trailing dots kept (the
+        // lactate-salt recordings' `m0.`, `m0..`, `m10.`) — and the
+        // /s prints once, the components without a type dropping out
+        // (`s1`).
         let kinds = ['b', 't', 'm', 's', 'i'];
         for kind in kinds {
             let mut present = false;
@@ -739,7 +747,16 @@ impl Engine {
             if present {
                 out.push('/');
                 out.push_str(kind.to_string().as_str());
-                out.push_str(&merge_runs(fields).join(";"));
+                let text = match kind {
+                    'm' => fields
+                        .iter()
+                        .map(|field| if field.is_empty() { "." } else { field.as_str() })
+                        .collect::<Vec<_>>()
+                        .join(""),
+                    's' => fields.iter().filter(|field| !field.is_empty()).cloned().collect::<Vec<_>>().join(";"),
+                    _ => merge_runs(fields).join(";"),
+                };
+                out.push_str(&text);
             }
         }
         // The fixed-H block: one /f over all components, in the same
