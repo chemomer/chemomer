@@ -637,33 +637,56 @@ fn synthesize_stereo(
         };
         let actual_bit = canonical::stereo::drawn_parity(structure, &neighbors, wedge_index, 1);
         let deviates = canonical_tri.zip(actual_bit).is_some_and(|(a, b)| a != b);
-        // The semantic-order delta: the @/@@ marks are defined over
-        // the SMILES semantic ligand order (previous atom, ring
-        // digits in order, branches in order, continuation); the
-        // recipe's slots and the perception's composition run in
-        // BOND order. The two orders differ exactly when a ring bond
-        // closed late (at the closing atom's token), and the
-        // reordering's parity flips the hand the mark asks for
-        // (chemomer#159's row-22 class: the ring-adjacent pair read
-        // the enantiomer on both synthesis paths). Fold the delta
-        // into the code with the geometric deviation.
-        let order_delta = ligand_orders.get(center).map_or(0u32, |semantic| {
-            let bond_position: Vec<usize> = neighbors
-                .iter()
-                .map(|ligand| semantic.iter().position(|&candidate| candidate == *ligand))
-                .collect::<Option<Vec<_>>>()
-                .unwrap_or_default();
-            let mut inversions = 0usize;
-            for i in 0..bond_position.len() {
-                for later in (i + 1)..bond_position.len() {
-                    if bond_position[i] > bond_position[later] {
-                        inversions += 1;
+        let flip = if neighbors.len() == 4 {
+            // Four heavy ligands: the tetrahedron closes on the FOURTH
+            // REAL LIGAND, not on a phantom hydrogen — the H-closing
+            // parity describes a different tetrahedron and never
+            // detects the hand this class draws (the
+            // bromochlorofluoromethane class). The realized bit is the
+            // reference-ordered triple product over the drawn
+            // coordinates under the provisional code; the mark demands
+            // @ (mark 1) ⇔ positive.
+            let semantic = ligand_orders
+                .get(center)
+                .cloned()
+                .unwrap_or_else(|| neighbors.clone());
+            let fitted = if *mark == 1 { 1u8 } else { 6 };
+            let realized = canonical::stereo::drawn_parity_four(
+                structure,
+                &semantic,
+                wedge_index,
+                u32::from(fitted),
+            );
+            realized.is_some_and(|realized_positive| realized_positive != (*mark == 1))
+        } else {
+            // The semantic-order delta: the @/@@ marks are defined over
+            // the SMILES semantic ligand order (previous atom, ring
+            // digits in order, branches in order, continuation); the
+            // recipe's slots and the perception's composition run in
+            // BOND order. The two orders differ exactly when a ring bond
+            // closed late (at the closing atom's token), and the
+            // reordering's parity flips the hand the mark asks for
+            // (chemomer#159's row-22 class: the ring-adjacent pair read
+            // the enantiomer on both synthesis paths). Fold the delta
+            // into the code with the geometric deviation.
+            let order_delta = ligand_orders.get(center).map_or(0u32, |semantic| {
+                let bond_position: Vec<usize> = neighbors
+                    .iter()
+                    .map(|ligand| semantic.iter().position(|&candidate| candidate == *ligand))
+                    .collect::<Option<Vec<_>>>()
+                    .unwrap_or_default();
+                let mut inversions = 0usize;
+                for i in 0..bond_position.len() {
+                    for later in (i + 1)..bond_position.len() {
+                        if bond_position[i] > bond_position[later] {
+                            inversions += 1;
+                        }
                     }
                 }
-            }
-            (inversions % 2) as u32
-        });
-        let flip = deviates ^ (order_delta == 1);
+                (inversions % 2) as u32
+            });
+            deviates ^ (order_delta == 1)
+        };
         let fitted = if *mark == 1 { 1u8 } else { 6 };
         let down: u8 = if flip && fitted == 1 {
             6
@@ -1955,5 +1978,28 @@ impl<'a> Writer<'a> {
             token.push_str(digit);
         }
         Ok(token)
+    }
+}
+
+#[cfg(test)]
+mod four_heavy_tests {
+    use crate::Engine;
+
+    /// The four-heavy-ligand class closes the tetrahedron on the real
+    /// fourth ligand (the bromochlorofluoromethane golden class): the
+    /// @/@@ marks realize the RDKit-canonical hands, not the mirror
+    /// the blind template drew when the parity never saw the fourth
+    /// ligand.
+    #[test]
+    fn the_four_heavy_marks_realize_the_canonical_hands() {
+        for (smiles, expected) in [
+            ("F[C@](Cl)(Br)I", "InChI=1S/CBrClFI/c2-1(3,4)5/t1-/m1/s1"),
+            ("F[C@@](Cl)(Br)I", "InChI=1S/CBrClFI/c2-1(3,4)5/t1-/m0/s1"),
+            ("Cl[C@](F)(Br)I", "InChI=1S/CBrClFI/c2-1(3,4)5/t1-/m0/s1"),
+            ("Cl[C@@](F)(Br)I", "InChI=1S/CBrClFI/c2-1(3,4)5/t1-/m1/s1"),
+        ] {
+            let engine = Engine::from_smiles(smiles).expect("engine");
+            assert_eq!(engine.inchi_string().expect("inchi"), expected, "{smiles}");
+        }
     }
 }

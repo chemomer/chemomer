@@ -421,6 +421,62 @@ fn center_parity(
 /// ever asks it to compare two drawings of one marked centre — a
 /// deviation detector, not the perception, which is
 /// [`super::tetra_geometry`]. `None` for degenerate geometry.
+/// The four-heavy-ligand drawn parity: the reference-ordered triple
+/// product over the drawn coordinates. The wedge target lifts by the
+/// drawn code's sign (1 = −z, 6 = +z, the construction's own
+/// convention); the other three stay in-plane. `true` when the
+/// realized bit is positive — the @ (mark 1) requirement over the
+/// SMILES semantic ligand order. None for degenerate geometry or an
+/// order that misses the drawn ligands.
+pub(crate) fn drawn_parity_four(
+    structure: &Structure,
+    order: &[usize],
+    wedge_bond: usize,
+    down: u32,
+) -> Option<bool> {
+    if order.len() != 4 {
+        return None;
+    }
+    let position = |atom: usize| structure.positions.get(atom).copied();
+    let (cx, cy) = position(structure.bonds[wedge_bond].0)?;
+    let mut coord = [[0.0f64; 3]; 4];
+    for (slot, &atom) in order.iter().enumerate() {
+        let (x, y) = position(atom)?;
+        let (dx, dy) = (x - cx, y - cy);
+        let len = (dx * dx + dy * dy).sqrt();
+        if len < 1e-9 {
+            return None;
+        }
+        let z = if structure.bonds[wedge_bond].1 == atom {
+            if down == 1 {
+                -len
+            } else {
+                len
+            }
+        } else {
+            0.0
+        };
+        coord[slot] = [dx / len, dy / len, z / len];
+    }
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let cross = |a: [f64; 3], b: [f64; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let v1 = sub(coord[1], coord[0]);
+    let v2 = sub(coord[2], coord[0]);
+    let v3 = sub(coord[3], coord[0]);
+    let triple = dot(cross(v1, v2), v3);
+    if triple.abs() < 1e-12 {
+        return None;
+    }
+    Some(triple > 0.0)
+}
+
 pub(crate) fn drawn_parity(
     structure: &Structure,
     ligands: &[usize],
