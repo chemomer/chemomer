@@ -1547,6 +1547,7 @@ fn reconstruct(layers: Layers) -> Result<Structure> {
         isotopic_h,
         folded_h: Vec::new(),
         protons_hard_moved: false,
+        free_protons: 0,
         ride_marks: Vec::new(),
         taut_ext: Default::default(),
         fold_source: Vec::new(),

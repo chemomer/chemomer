@@ -1749,6 +1749,7 @@ mod tests {
             isotopic_h: Default::default(),
             folded_h: Vec::new(),
             protons_hard_moved: false,
+            free_protons: 0,
             ride_marks: Vec::new(),
             fold_source: Vec::new(),
             taut_ext: Default::default(),

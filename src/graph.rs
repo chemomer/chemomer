@@ -96,6 +96,11 @@ pub struct Structure {
     /// t-group gates relax to donor-only and the salt merge admits
     /// t-group-carrying candidates without a negative donor.
     pub protons_hard_moved: bool,
+    /// Free protons the reader lifted out of the structure: isolated
+    /// positively charged hydrogen atoms (the reference's ATT_PROTON)
+    /// never reach the formula — each leaves the atom list and rides
+    /// the /p balance instead (a lone H+ prints bare `/p+1`).
+    pub free_protons: u32,
     /// Per-bond mobility marks the proton ride left (parallel to
     /// `bonds`, zero = plain): the reference's BNS ride persists the
     /// moved bonds as bond TYPES, not concrete orders — ALT12NS (9,
@@ -221,6 +226,65 @@ impl Structure {
         })
     }
 
+    /// Lift the free protons out of the structure: every isolated
+    /// positively charged hydrogen atom (no bonds — the reference's
+    /// ATT_PROTON) leaves the atom list, the remaining atoms renumber,
+    /// and the count lands on `free_protons` for the /p balance. A
+    /// bonded H (even charged) stays — only the disconnected proton is
+    /// free.
+    pub fn lift_free_protons(&mut self) -> u32 {
+        let bonded: std::collections::BTreeSet<usize> = self
+            .bonds
+            .iter()
+            .flat_map(|&(from, to, _)| [from, to])
+            .collect();
+        let removed: std::collections::BTreeSet<usize> = self
+            .atoms
+            .iter()
+            .enumerate()
+            .filter(|(index, atom)| {
+                atom.element == "H" && atom.charge == 1 && !bonded.contains(index)
+            })
+            .map(|(index, _)| index)
+            .collect();
+        if removed.is_empty() {
+            return 0;
+        }
+        let mut remap = vec![usize::MAX; self.atoms.len()];
+        let mut kept_atoms = Vec::with_capacity(self.atoms.len() - removed.len());
+        let mut kept_positions = Vec::new();
+        for (index, atom) in std::mem::take(&mut self.atoms).into_iter().enumerate() {
+            if removed.contains(&index) {
+                continue;
+            }
+            remap[index] = kept_atoms.len();
+            kept_atoms.push(atom);
+        }
+        for (index, position) in std::mem::take(&mut self.positions).into_iter().enumerate() {
+            if !removed.contains(&index) {
+                kept_positions.push(position);
+            }
+        }
+        self.atoms = kept_atoms;
+        self.positions = kept_positions;
+        self.bonds = std::mem::take(&mut self.bonds)
+            .into_iter()
+            .map(|(from, to, kind)| (remap[from], remap[to], kind))
+            .collect();
+        self.stereo_bonds = std::mem::take(&mut self.stereo_bonds);
+        self.isotopic_h = self
+            .isotopic_h
+            .iter()
+            .map(|(index, counts)| {
+                let remapped = remap.get(*index).copied().unwrap_or(usize::MAX);
+                (remapped, *counts)
+            })
+            .filter(|(index, _)| *index != usize::MAX)
+            .collect();
+        self.free_protons = removed.len() as u32;
+        self.free_protons
+    }
+
     /// The disconnected fragments as independent structures, in
     /// first-appearance order. Each fragment's `fold_source` carries
     /// the fragment-internal index -> WHOLE-structure index map, so a
@@ -315,6 +379,7 @@ impl Structure {
                     })
                     .collect(),
                 protons_hard_moved: self.protons_hard_moved,
+                free_protons: 0,
                 ride_marks: Vec::new(),
                 taut_ext: self.taut_ext,
                 chiral_flag: self.chiral_flag,

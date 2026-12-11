@@ -227,7 +227,7 @@ impl Engine {
     /// separator.
     #[allow(clippy::too_many_arguments)]
     fn from_prepared(
-        base: Structure,
+        mut base: Structure,
         original: Structure,
         options: Options,
         salt_disconnected: bool,
@@ -236,6 +236,12 @@ impl Engine {
         polymer: Option<crate::layers::polymer::PolymerLayer>,
         noedits_aux: Option<String>,
     ) -> Result<Self> {
+        // An isolated positively charged hydrogen atom is a free
+        // PROTON (the reference's ATT_PROTON): it never reaches the
+        // formula — each leaves the atom list and rides the /p
+        // balance (a lone H+ prints bare `/p+1`; the Ti chelate's four
+        // print `/p+4`).
+        let free_protons = base.lift_free_protons();
         let fragments = base.split_components();
         if fragments.len() > 1 {
             let siblings = fragments
@@ -245,7 +251,7 @@ impl Engine {
             return Ok(Engine {
                 structure: Structure::default(),
                 original,
-                proton_shift: 0,
+                proton_shift: free_protons as i32,
                 options,
                 fixed_h: None,
                 layers: Vec::new(),
@@ -290,10 +296,16 @@ impl Engine {
         structure.taut_ext = options.taut_ext();
         // The (DE)PROTONATION normalization: charged structures read
         // as their conjugate form before any layer runs; the pinned
-        // H/charge state is final.
-        let mut proton_shift = 0;
+        // H/charge state is final. The reader's free protons (the
+        // isolated H+ atoms it lifted) open the balance — they surface
+        // as /p unless a component's conjugate-form pass nets them out
+        // (acetate + H+ reads as neutral acetic acid).
+        let mut proton_shift = structure.free_protons as i32;
         if let Some(std) = crate::canonical::protons::standardize(&structure) {
-            proton_shift = std.removed_protons as i32 - std.added_protons as i32;
+            // The pass's added protons draw from the free pool the
+            // reader lifted: the two contributions NET (acetate's
+            // conjugate pass adds the very H+ that was lifted).
+            proton_shift += std.removed_protons as i32 - std.added_protons as i32;
             structure.protons_hard_moved = std.hard_moved;
             for (atom, h) in structure.atoms.iter_mut().zip(&std.h) {
                 atom.h_count = *h;
@@ -445,6 +457,13 @@ impl Engine {
                 appended_z = true;
             }
             if let Some(segment) = layer.emit(&self.structure)? {
+                // An EMPTY segment (the formula layer over a structure
+                // with no atoms — the bare free-proton input) carries
+                // nothing: the next layer's `/` lands straight on the
+                // version prefix (`InChI=1S/p+1`, the oracle's shape).
+                if segment.is_empty() {
+                    continue;
+                }
                 if appended {
                     out.push('/');
                 }
@@ -653,6 +672,53 @@ impl Engine {
                 _ => groups.push(vec![index]),
             }
         }
+        // Identical components — the same constitution under the same
+        // formula, a contiguous run after the constitutional sort —
+        // order by their stereo fields DESCENDING over the parity
+        // BITS: a stereo-bearing component precedes its stereo-free
+        // twin, a class whose center differs from its first (`+`,
+        // bit 1) precedes the same-handed class (`-`, bit 0), and
+        // within a class the m1 twin precedes its m0 twin (the
+        // breadth18 recording's four enantiomeric twins order
+        // [1,4,2,3] over their file order [1,2,3,4]; the breadth16
+        // racemate rows put the defined twin before the blind one).
+        for members in &mut groups {
+            let mut run_start = 0;
+            for position in 1..=members.len() {
+                let same_run = position < members.len()
+                    && compare_components(
+                        &self.siblings[members[run_start]],
+                        &self.siblings[members[position]],
+                    ) == std::cmp::Ordering::Equal;
+                if !same_run {
+                    let run = &mut members[run_start..position];
+                    run.sort_by(|&a, &b| {
+                        let key = |member: usize| {
+                            let field = |kind: char| {
+                                parts[member]
+                                    .iter()
+                                    .find(|(k, _)| *k == kind)
+                                    .map(|(_, v)| v[1..].to_string())
+                                    .unwrap_or_default()
+                            };
+                            let centers = field('t');
+                            let bits: String = centers
+                                .chars()
+                                .filter(|c| !c.is_ascii_digit())
+                                .map(|c| match c {
+                                    '+' => '1',
+                                    '-' => '0',
+                                    _ => '2',
+                                })
+                                .collect();
+                            (!centers.is_empty(), bits, field('m'))
+                        };
+                        key(b).cmp(&key(a))
+                    });
+                    run_start = position;
+                }
+            }
+        }
         // The top-level prefix speaks the whole component list — the
         // beta flavor when the SUM crosses the bound, even when each
         // component stays under it (the reference's nAtomsAllComp).
@@ -698,9 +764,11 @@ impl Engine {
             }
         }
         // The net proton shift: one segment, the sum of the
-        // components' shifts, omitted when nothing moved (the
-        // reference's /p rides after /q, before /z).
-        let net: i32 = self.siblings.iter().map(|s| s.proton_shift).sum();
+        // components' shifts plus the reader's free protons, omitted
+        // when nothing moved (the reference's /p rides after /q,
+        // before /z).
+        let net: i32 =
+            self.proton_shift + self.siblings.iter().map(|s| s.proton_shift).sum::<i32>();
         if net != 0 {
             let sign = if net > 0 { '+' } else { '-' };
             out.push('/');
