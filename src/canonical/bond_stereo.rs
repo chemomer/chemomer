@@ -118,10 +118,14 @@ pub(crate) fn states(
         if crate::graph::is_moved_stereo(code.unwrap_or(0)) {
             continue;
         }
+        let topology = Topology::double(from, to);
         let parity = if matches!(code, Some(3 | 4)) {
+            if !both_ends_substitutable(structure, counts, ranks, topology) {
+                continue;
+            }
             Parity::Unknown
         } else {
-            match stereogerm(structure, counts, ranks, Topology::double(from, to)) {
+            match stereogerm(structure, counts, ranks, topology) {
                 Stereogerm::None => continue,
                 Stereogerm::Undefined => Parity::Undefined,
                 Stereogerm::Drawn {
@@ -130,7 +134,7 @@ pub(crate) fn states(
                 } => Parity::Defined(u32::from(left_odd != right_odd)),
             }
         };
-        out.push((Topology::double(from, to), Some(parity)));
+        out.push((topology, Some(parity)));
     }
     // The cumulene chains: the walk registered each by its two end
     // atoms, which are no bond of the structure.
@@ -159,6 +163,9 @@ pub(crate) fn states(
             continue;
         }
         let parity = if codes.iter().any(|code| matches!(code, Some(3 | 4))) {
+            if !both_ends_substitutable(structure, counts, ranks, topology) {
+                continue;
+            }
             Parity::Unknown
         } else {
             match stereogerm(structure, counts, ranks, topology) {
@@ -324,6 +331,17 @@ enum Stereogerm {
 /// direction, leaves the parity UNDEFINED.
 const MIN_BOND_LEN: f64 = 0.000001;
 const MIN_SINE: f64 = 0.03;
+
+fn both_ends_substitutable(
+    structure: &Structure,
+    counts: &[u32],
+    ranks: &[u32],
+    topology: Topology,
+) -> bool {
+    let [(a, partner_a), (b, partner_b)] = topology.faces;
+    end_ligands(structure, counts, ranks, a, partner_a).is_some()
+        && end_ligands(structure, counts, ranks, b, partner_b).is_some()
+}
 
 fn stereogerm(
     structure: &Structure,
@@ -877,6 +895,57 @@ mod tests {
             crate::canonical::stereo::Emission::default()
         )
         .is_empty());
+    }
+
+    #[test]
+    fn crossed_terminal_methylene_emits_no_unknown_parity() {
+        // Hexa-1,3-diene with a crossed terminal =CH2 (stereo 3) beside a
+        // defined internal double bond: the =CH2 end carries two identical H
+        // so the crossed code is ignored (matches the oracle; breadth17-4/9).
+        let mut structure = laid(
+            vec![("C", 2), ("C", 1), ("C", 1), ("C", 1), ("C", 2), ("C", 3)],
+            vec![(0, 1, 2), (1, 2, 1), (2, 3, 2), (3, 4, 1), (4, 5, 1)],
+            vec![
+                (0.0, 0.0),
+                (1.5, 0.0),
+                (2.25, 1.299),
+                (3.75, 1.299),
+                (4.5, 0.0),
+                (6.0, 0.0),
+            ],
+        );
+        structure.stereo_bonds.insert(0, 3);
+        let ranks = [1u32, 3, 5, 6, 4, 2];
+        assert_eq!(
+            segments(
+                &structure,
+                &[2, 1, 1, 1, 2, 3],
+                &ranks,
+                &ranks,
+                crate::canonical::stereo::Emission::default()
+            ),
+            vec![('b', "b6-5-".to_string())]
+        );
+        // Crossed =NH imine still emits unknown parity under SUU (H + lone pair).
+        let mut imine = laid(
+            vec![("C", 3), ("C", 1), ("N", 1)],
+            vec![(0, 1, 1), (1, 2, 2)],
+            vec![(0.0, 0.0), (1.5, 0.0), (2.25, 1.299)],
+        );
+        imine.stereo_bonds.insert(1, 3);
+        assert_eq!(
+            segments(
+                &imine,
+                &[3, 1, 1],
+                &[1, 2, 3],
+                &[1, 2, 3],
+                crate::canonical::stereo::Emission {
+                    keep_undefined: true,
+                    ..Default::default()
+                }
+            ),
+            vec![('b', "b3-2?".to_string())]
+        );
     }
 
     #[test]
