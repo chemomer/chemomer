@@ -29,7 +29,7 @@ pub mod protons;
 mod search;
 pub mod stereo;
 pub(crate) mod stereo_walk;
-mod table;
+pub(crate) mod table;
 pub mod tautomer;
 pub(crate) mod tetra_geometry;
 

@@ -1450,33 +1450,84 @@ fn compare_components(a: &Engine, b: &Engine) -> std::cmp::Ordering {
             return count_b.cmp(count_a);
         }
     }
-    // More atoms first — nNumberOfAtoms counts TERMINAL H too (the
-    // bare O of the permanganate recording sorts AFTER its waters:
-    // 1 atom against H2O's 3).
-    let atoms_with_h = |s: &Engine| -> usize {
-        s.structure.atoms.len() + s.structure.hydrogens().iter().sum::<u32>() as usize
-    };
-    let ordering = atoms_with_h(b).cmp(&atoms_with_h(a));
+    // The termination rule (CompareHillFormulasNoH's "string
+    // termination > any character"): a formula whose terms ran out
+    // while the other's continue sorts LAST. The bare-hydride
+    // component's Hill is nothing but a dropped H term — it exhausts
+    // at once and lands after the metal (the metal-hydride rows' Pt
+    // before the hydride H).
+    let ordering = tb.len().cmp(&ta.len());
     if ordering != Ordering::Equal {
         return ordering;
     }
-    // Greater periodic numbers first, canonical order per component.
-    let ranks = |s: &Engine| -> Vec<u32> {
-        let mut elements: Vec<u32> = s
-            .structure
-            .atoms
-            .iter()
-            .map(|atom| crate::canonical::protons::el_number(&atom.element).unwrap_or(0) as u32)
-            .collect();
-        elements.sort_unstable();
-        elements
-    };
-    let (ra, rb) = (ranks(a), ranks(b));
-    let ordering = rb.cmp(&ra);
+    // More HEAVY atoms first — the reference's nNumberOfAtoms
+    // excludes terminal H (ichimake.c: "compare number of atoms
+    // (excluding terminal H)"); the hydrogens have their own step
+    // below. The earlier terminal-H-counting shortcut ordered the
+    // breadth20-13 nucleotides by their H difference a step early.
+    let ordering = b.structure.atoms.len().cmp(&a.structure.atoms.len());
     if ordering != Ordering::Equal {
         return ordering;
     }
-    // Fewer total H first.
+    // Greater periodic numbers first, in CANONICAL order per
+    // component (ichimake.c: the reference compares `nAtom[i]` per
+    // canonical rank, not the sorted multiset — near-identical
+    // constitutions whose Hill terms agree are ordered by their
+    // skeletons, the breadth20-13 nucleotides).
+    let canonical_elements = |s: &Engine| -> Option<Vec<u32>> {
+        if s.structure.atoms.len() < 2 {
+            return None;
+        }
+        let (adjacency, invariants) = crate::canonical::graph_of(&s.structure);
+        let counts = crate::layers::standardization::adjusted_hydrogens(&s.structure);
+        let mask = crate::canonical::tautomer::endpoint_mask(&s.structure, &counts);
+        let groups = crate::canonical::main_canon_groups(&s.structure, &counts);
+        let ranks = crate::canonical::canonical_ranks(
+            &adjacency,
+            &invariants,
+            &crate::canonical::tautomer::without_mobile_h(&counts, &mask),
+            &groups,
+        );
+        let mut by_rank = vec![0u32; ranks.len()];
+        for (index, &rank) in ranks.iter().enumerate() {
+            let element = crate::canonical::protons::el_number(&s.structure.atoms[index].element)
+                .unwrap_or(0) as u32;
+            let slot = (rank - 1) as usize;
+            by_rank[slot] = element;
+        }
+        Some(by_rank)
+    };
+    if let (Some(elements_a), Some(elements_b)) = (canonical_elements(a), canonical_elements(b)) {
+        let ordering = elements_b.cmp(&elements_a);
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+        // The connection tables: longer first, then greater entries
+        // first (CompINChI2's lenConnTable/nConnTable steps) — the
+        // table's compare encodes the reference's negation.
+        let table = |s: &Engine| -> crate::canonical::table::ConnectionTable {
+            let (adjacency, invariants) = crate::canonical::graph_of(&s.structure);
+            let counts = crate::layers::standardization::adjusted_hydrogens(&s.structure);
+            let mask = crate::canonical::tautomer::endpoint_mask(&s.structure, &counts);
+            let groups = crate::canonical::main_canon_groups(&s.structure, &counts);
+            crate::canonical::canonical_table(
+                &adjacency,
+                &invariants,
+                &crate::canonical::tautomer::without_mobile_h(&counts, &mask),
+                &groups,
+            )
+        };
+        let ordering = table(a).compare(&table(b));
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+    }
+    // MORE total H first — the reference's `num_H2 - num_H1` under
+    // its descending-sort convention (ichimake.c: "compare total
+    // number of H (inverse: H3 < H2)" reads the sort's point of view:
+    // the H-rich component is the greater, sorting first). The
+    // permanganate recording's waters before its bare O ride this
+    // step; so do the butane/butene probes (the H-rich first).
     let hydrogens = |s: &Engine| -> u32 { s.structure.hydrogens().iter().sum() };
     let ordering = hydrogens(b).cmp(&hydrogens(a));
     if ordering != Ordering::Equal {
