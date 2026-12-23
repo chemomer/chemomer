@@ -6,7 +6,7 @@ InChIKey — with no third-party binary at runtime.
 
 It is gated by the shared oracle corpus
 [inchi-tests](https://github.com/chemomer/inchi-tests), pinned in CI
-at `v0.3.41` (5,627 identity fixtures). The corpus is recorded from
+at `v0.3.77` (116,892 identity fixtures). The corpus is recorded from
 IUPAC `inchi-1` (MIT) at
 development time; the IUPAC binary is a test oracle only and is never
 shipped or executed by this engine.
